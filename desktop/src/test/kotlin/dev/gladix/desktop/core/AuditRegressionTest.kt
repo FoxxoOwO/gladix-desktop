@@ -4,22 +4,31 @@ import dev.brahmkshatriya.echo.common.models.Track
 import dev.brahmkshatriya.echo.common.models.User
 import dev.gladix.desktop.core.platform.DiscordPresence
 import dev.gladix.desktop.core.player.PlayerController
+import dev.gladix.desktop.core.player.isRecoverableStreamError
+import dev.gladix.desktop.ui.upNextIndices
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import org.junit.jupiter.api.Assertions.assertArrayEquals
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.io.ByteArrayInputStream
 import java.io.File
+import java.io.IOException
+import java.io.InputStream
+import java.net.SocketTimeoutException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.file.Path
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 class AuditRegressionTest {
 
@@ -100,7 +109,7 @@ class AuditRegressionTest {
     }
 
     @Test
-    fun `AudioCacheManager isolates entries by quality and cleans truncated streams`() {
+    fun `AudioCacheManager spools progressively, isolates by quality and discards incomplete or failed streams`() {
         val prefs = PrefsSettings(tempDir.resolve("cache.properties").toFile())
         prefs.putString(PrefsSettings.KEY_QUALITY, PrefsSettings.QUALITY_128)
         prefs.putInt(PrefsSettings.KEY_CACHE_SIZE_MB, 50)
@@ -109,31 +118,99 @@ class AuditRegressionTest {
         val cache = AudioCacheManager(DeezerClient(prefs), prefs, scope, cacheDir)
 
         try {
-            // Write a valid FLAC cache entry for QUALITY_128 key via wrapTeeStream? Better: place file matching key.
-            val payload = "ID3".toByteArray() + ByteArray(2048)
-            val stream = cache.wrapTeeStream("t1_${PrefsSettings.QUALITY_128}", ByteArrayInputStream(payload))
-            // Close early before EOF -> must discard .part file.
-            stream.read()
-            stream.close()
+            val payload = "ID3".toByteArray() + ByteArray(4096) { (it % 199).toByte() }
+
+            // 1. Blocked/cancelled stream -> must discard .part file and not cache.
+            val gate = CountDownLatch(1)
+            val blockedUpstream = object : InputStream() {
+                private var sent = false
+                override fun read(): Int = -1
+                override fun read(b: ByteArray, off: Int, len: Int): Int {
+                    if (!sent) {
+                        sent = true
+                        val n = minOf(len, 64)
+                        System.arraycopy(payload, 0, b, off, n)
+                        return n
+                    }
+                    gate.await(5, TimeUnit.SECONDS)
+                    return -1
+                }
+                override fun close() {
+                    gate.countDown()
+                }
+            }
+            val cancelledStream = cache.wrapTeeStream("t1_${PrefsSettings.QUALITY_128}", blockedUpstream)
+            assertEquals('I'.code, cancelledStream.read())
+            cancelledStream.close()
+            Thread.sleep(100)
             assertFalse(File(cacheDir, "t1_${PrefsSettings.QUALITY_128}.part").exists())
             assertNull(cache.getCached("t1"))
 
-            // Complete stream -> becomes cached under QUALITY_128, NOT visible under QUALITY_FLAC.
-            val fullStream = cache.wrapTeeStream("t1_${PrefsSettings.QUALITY_128}", ByteArrayInputStream(payload))
-            fullStream.readAllBytes()
-            fullStream.close()
-
-            val deadline = System.currentTimeMillis() + 3000
-            while (cache.getCached("t1") == null && System.currentTimeMillis() < deadline) {
-                Thread.sleep(20)
+            // 2. Failing upstream -> reader receives IOException and .part file is discarded.
+            val failingUpstream = object : InputStream() {
+                private var sent = false
+                override fun read(): Int = -1
+                override fun read(b: ByteArray, off: Int, len: Int): Int {
+                    if (!sent) {
+                        sent = true
+                        val n = minOf(len, 128)
+                        System.arraycopy(payload, 0, b, off, n)
+                        return n
+                    }
+                    throw IOException("CDN reset")
+                }
             }
-            assertNotNull(cache.getCached("t1"))
+            val failingReader = cache.wrapTeeStream("t2_${PrefsSettings.QUALITY_128}", failingUpstream)
+            assertThrows(IOException::class.java) {
+                failingReader.readAllBytes()
+            }
+            failingReader.close()
+            assertFalse(File(cacheDir, "t2_${PrefsSettings.QUALITY_128}.part").exists())
+            assertNull(cache.getCached("t2"))
+
+            // 3. Slow chunked upstream -> spools cleanly, promotes to cache on close(), isolated by quality.
+            val chunkedUpstream = object : InputStream() {
+                private var pos = 0
+                override fun read(): Int = if (pos < payload.size) payload[pos++].toInt() and 0xFF else -1
+                override fun read(b: ByteArray, off: Int, len: Int): Int {
+                    if (pos >= payload.size) return -1
+                    Thread.sleep(5)
+                    val n = minOf(len, 512, payload.size - pos)
+                    System.arraycopy(payload, pos, b, off, n)
+                    pos += n
+                    return n
+                }
+            }
+            val fullStream = cache.wrapTeeStream("t1_${PrefsSettings.QUALITY_128}", chunkedUpstream)
+            val actual = fullStream.readAllBytes()
+            fullStream.close()
+            assertArrayEquals(payload, actual)
+
+            val cached = cache.getCached("t1")
+            assertNotNull(cached)
+            assertArrayEquals(payload, cached!!.readBytes())
 
             prefs.putString(PrefsSettings.KEY_QUALITY, PrefsSettings.QUALITY_FLAC)
             assertNull(cache.getCached("t1"))
         } finally {
             scope.cancel()
         }
+    }
+
+    @Test
+    fun `isRecoverableStreamError identifies network and stall failures`() {
+        assertTrue(isRecoverableStreamError(SocketTimeoutException("timeout")))
+        assertTrue(isRecoverableStreamError(RuntimeException("wrapped", IOException("reset"))))
+        assertTrue(isRecoverableStreamError(IllegalStateException("Audio decoder stalled")))
+        assertFalse(isRecoverableStreamError(IllegalArgumentException("Unsupported format")))
+    }
+
+    @Test
+    fun `upNextIndices respects shuffle order and bounds`() {
+        assertEquals(listOf(2, 3), upNextIndices(queueSize = 4, currentIndex = 1, shuffle = false, shuffleOrder = emptyList()))
+        assertEquals(listOf(0, 3), upNextIndices(queueSize = 4, currentIndex = 2, shuffle = true, shuffleOrder = listOf(1, 2, 0, 3)))
+        assertEquals(emptyList<Int>(), upNextIndices(queueSize = 0, currentIndex = -1, shuffle = false, shuffleOrder = emptyList()))
+        assertEquals(emptyList<Int>(), upNextIndices(queueSize = 4, currentIndex = 3, shuffle = true, shuffleOrder = listOf(1, 2, 0, 3)))
     }
 
     @Test

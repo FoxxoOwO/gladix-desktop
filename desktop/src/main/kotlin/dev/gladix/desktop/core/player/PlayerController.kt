@@ -106,6 +106,7 @@ class PlayerController(
     private var scrobbleJob: Job? = null
     private var scrobbledId: String? = null
     private var lastSystemPosition = 0L
+    private var retryCount = 0
 
     val current: Track? get() = queue.getOrNull(index)
 
@@ -453,8 +454,9 @@ class PlayerController(
         shuffleOrder = positions
     }
 
-    private fun startCurrent(startAt: Long) {
+    private fun startCurrent(startAt: Long, isRetry: Boolean = false) {
         val track = current ?: return
+        if (!isRetry) retryCount = 0
         scrobbleJob?.cancel()
         scrobbledId = null
         playJob?.cancel()
@@ -465,7 +467,7 @@ class PlayerController(
             positionMs = startAt
             // Stale until the decoder reports the new stream.
             streamQuality = null
-            history.add(track)
+            if (!isRetry) history.add(track)
             persist()
 
             val opener: suspend () -> InputStream = {
@@ -566,6 +568,18 @@ class PlayerController(
     }
 
     private suspend fun onEngineError(t: Throwable) {
+        val track = current
+        if (track != null && retryCount < MAX_MIDTRACK_RETRIES && isRecoverableStreamError(t)) {
+            retryCount++
+            val resumeTrackId = track.id
+            val resumeAt = positionMs
+            isBuffering = true
+            delay(1_000L * retryCount)
+            if (current?.id == resumeTrackId) {
+                startCurrent(resumeAt, isRetry = true)
+                return
+            }
+        }
         isBuffering = false
         isPlaying = false
         error = t.message ?: t::class.simpleName ?: "Playback failed"
@@ -580,3 +594,19 @@ internal fun mutedVolume(current: Float, remembered: Float): Float =
     if (current > 0.01f) 0f else remembered.takeIf { it > 0.01f } ?: DEFAULT_VOLUME
 
 private const val DEFAULT_VOLUME = 0.85f
+private const val MAX_MIDTRACK_RETRIES = 2
+
+internal fun isRecoverableStreamError(t: Throwable): Boolean {
+    var cur: Throwable? = t
+    var depth = 0
+    while (cur != null && depth < 8) {
+        if (cur is java.io.IOException) return true
+        val msg = cur.message?.lowercase().orEmpty()
+        if (msg.contains("stalled") || msg.contains("timeout") || msg.contains("reset")) {
+            return true
+        }
+        cur = cur.cause
+        depth++
+    }
+    return false
+}

@@ -15,6 +15,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 object AudioStreamProvider {
 
+    internal const val BLOCK_SIZE = 2048
+
     private val bufferPool = ConcurrentLinkedQueue<ByteArray>()
 
     internal fun getBuffer(size: Int): ByteArray {
@@ -28,13 +30,74 @@ object AudioStreamProvider {
         }
     }
 
+    internal class DecryptingInputStream(
+        input: InputStream,
+        private val key: String,
+        alignedStart: Long,
+        dropBytes: Int
+    ) : FilterInputStream(input) {
+        private var blockCounter = alignedStart / BLOCK_SIZE
+        private var toDrop = dropBytes
+        private val tempBuffer = getBuffer(BLOCK_SIZE)
+        private var decodedBlock: ByteArray = tempBuffer
+        private var decodedPos = 0
+        private var decodedLen = 0
+        private val singleByte = ByteArray(1)
+        private val closed = AtomicBoolean(false)
+
+        override fun read(): Int {
+            val n = read(singleByte, 0, 1)
+            return if (n < 0) -1 else singleByte[0].toInt() and 0xFF
+        }
+
+        override fun read(buf: ByteArray, off: Int, len: Int): Int {
+            if (len == 0) return 0
+            while (decodedPos >= decodedLen) {
+                var totalRead = 0
+                while (totalRead < BLOCK_SIZE) {
+                    val r = `in`.read(tempBuffer, totalRead, BLOCK_SIZE - totalRead)
+                    if (r == -1) break
+                    totalRead += r
+                }
+                if (totalRead == 0) return -1
+
+                decodedBlock = if (totalRead == BLOCK_SIZE && blockCounter % 3 == 0L) {
+                    Utils.decryptBlowfish(tempBuffer, key)
+                } else {
+                    tempBuffer
+                }
+                blockCounter++
+
+                val drop = minOf(toDrop, totalRead)
+                toDrop -= drop
+                decodedPos = drop
+                decodedLen = totalRead
+            }
+
+            val toCopy = minOf(len, decodedLen - decodedPos)
+            System.arraycopy(decodedBlock, decodedPos, buf, off, toCopy)
+            decodedPos += toCopy
+            return toCopy
+        }
+
+        override fun close() {
+            if (closed.compareAndSet(false, true)) {
+                try {
+                    super.close()
+                } finally {
+                    returnBuffer(tempBuffer)
+                }
+            }
+        }
+    }
+
     suspend fun openStream(
         streamable: Streamable,
         client: OkHttpClient,
         startByte: Long = 0,
         endByte: Long = -1
     ): InputStream = withContext(Dispatchers.IO) {
-        val blockSize = 2048L
+        val blockSize = BLOCK_SIZE.toLong()
         val alignedStart = startByte - (startByte % blockSize)
         val dropBytes = (startByte % blockSize).toInt()
 
@@ -60,51 +123,9 @@ object AudioStreamProvider {
         }
 
         val rawStream = response.body.byteStream()
-
-        BufferedInputStream(object : FilterInputStream(rawStream) {
-            private var blockCounter = alignedStart / blockSize
-            private var toDrop = dropBytes
-            private val tempBuffer = getBuffer(blockSize.toInt())
-            private val closed = AtomicBoolean(false)
-
-            override fun read(buf: ByteArray, off: Int, len: Int): Int {
-                while (true) {
-                    val chunkSize = blockSize.toInt().coerceAtMost(len)
-                    var totalRead = 0
-
-                    while (totalRead < chunkSize) {
-                        val r = `in`.read(tempBuffer, totalRead, chunkSize - totalRead)
-                        if (r == -1) break
-                        totalRead += r
-                    }
-                    if (totalRead == 0) return -1
-
-                    val processed = if (totalRead == chunkSize && blockCounter % 3 == 0L) {
-                        Utils.decryptBlowfish(tempBuffer, key)
-                    } else {
-                        tempBuffer
-                    }
-                    blockCounter++
-
-                    val drop = minOf(toDrop, totalRead)
-                    toDrop -= drop
-                    val toCopy = totalRead - drop
-                    if (toCopy == 0) continue
-                    System.arraycopy(processed, drop, buf, off, toCopy)
-                    return toCopy
-                }
-            }
-
-            override fun close() {
-                if (closed.compareAndSet(false, true)) {
-                    try {
-                        super.close()
-                    } finally {
-                        returnBuffer(tempBuffer)
-                    }
-                }
-            }
-
-        }, blockSize.toInt() * 4)
+        BufferedInputStream(
+            DecryptingInputStream(rawStream, key, alignedStart, dropBytes),
+            BLOCK_SIZE * 4
+        )
     }
 }

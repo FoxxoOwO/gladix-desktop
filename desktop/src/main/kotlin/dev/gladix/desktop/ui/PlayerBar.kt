@@ -26,6 +26,7 @@ import androidx.compose.material.icons.rounded.RepeatOne
 import androidx.compose.material.icons.rounded.Shuffle
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -36,6 +37,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -128,12 +130,20 @@ fun PlayerBar(
                         .clip(RoundedCornerShape(50))
                         .background(MaterialTheme.colorScheme.primary)
                 ) {
-                    Icon(
-                        imageVector = if (player.isPlaying) Icons.Rounded.Pause
-                        else Icons.Rounded.PlayArrow,
-                        contentDescription = UiStrings.s.play,
-                        tint = MaterialTheme.colorScheme.onPrimary
-                    )
+                    if (player.isBuffering) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(22.dp),
+                            strokeWidth = 2.5.dp,
+                            color = MaterialTheme.colorScheme.onPrimary
+                        )
+                    } else {
+                        Icon(
+                            imageVector = if (player.isPlaying) Icons.Rounded.Pause
+                            else Icons.Rounded.PlayArrow,
+                            contentDescription = UiStrings.s.play,
+                            tint = MaterialTheme.colorScheme.onPrimary
+                        )
+                    }
                 }
                 IconButton(onClick = { player.next() }, enabled = track != null) {
                     Icon(Icons.Rounded.SkipNext, contentDescription = UiStrings.s.next)
@@ -206,7 +216,7 @@ private fun SeekBar(player: PlayerController) {
     val duration = player.durationMs
     val position = player.positionMs
     if (duration <= 0) return
-    var dragging by remember { mutableStateOf<Float?>(null) }
+    var dragging by remember(player.current?.id) { mutableStateOf<Float?>(null) }
     Row(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp),
         verticalAlignment = Alignment.CenterVertically
@@ -295,6 +305,7 @@ private const val VOLUME_STEP = 0.02f
  * only reacts to non-zero scroll deltas.
  */
 private fun Modifier.onPointerScroll(onScroll: (Float) -> Unit): Modifier = composed {
+    val currentOnScroll by rememberUpdatedState(onScroll)
     pointerInput(Unit) {
         awaitPointerEventScope {
             while (true) {
@@ -306,7 +317,7 @@ private fun Modifier.onPointerScroll(onScroll: (Float) -> Unit): Modifier = comp
                     }
                     if (delta != 0f) {
                         // Scrolling up (negative in Compose) raises the volume.
-                        onScroll(-delta)
+                        currentOnScroll(-delta)
                     }
                 }
             }

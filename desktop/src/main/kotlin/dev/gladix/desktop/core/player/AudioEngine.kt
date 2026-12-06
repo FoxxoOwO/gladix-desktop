@@ -167,10 +167,20 @@ class AudioEngine(private val scope: CoroutineScope) {
 
         // Decode-and-drop forward to the requested position.
         var toSkip = targetFrames * frameSize
+        var zeroReads = 0
         while (toSkip > 0 && mySession == session.get()) {
             val want = min(buffer.size.toLong(), toSkip).toInt()
             val read = audio.read(buffer, 0, want)
             if (read < 0) break
+            if (read == 0) {
+                zeroReads++
+                if (zeroReads >= 50) {
+                    throw java.io.IOException("Audio decoder stalled while seeking")
+                }
+                delay(10)
+                continue
+            }
+            zeroReads = 0
             toSkip -= read
             frames += read / frameSize
         }
@@ -183,6 +193,7 @@ class AudioEngine(private val scope: CoroutineScope) {
             onPlayingChanged?.invoke(true)
         }
 
+        zeroReads = 0
         while (mySession == session.get()) {
             if (paused) {
                 delay(50)
@@ -190,7 +201,15 @@ class AudioEngine(private val scope: CoroutineScope) {
             }
             val read = audio.read(buffer, 0, buffer.size)
             if (read < 0) break
-            if (read == 0) continue
+            if (read == 0) {
+                zeroReads++
+                if (zeroReads >= 50) {
+                    throw java.io.IOException("Audio decoder stalled")
+                }
+                delay(10)
+                continue
+            }
+            zeroReads = 0
             if (usingGain) {
                 dataLine.write(buffer, 0, read)
             } else {

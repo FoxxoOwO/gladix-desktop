@@ -58,7 +58,11 @@ fun SearchScreen(state: AppState) {
             leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
             trailingIcon = {
                 if (query.isNotEmpty()) {
-                    IconButton(onClick = { query = "" }) {
+                    IconButton(onClick = {
+                        query = ""
+                        submitted = ""
+                        state.searchQuery = ""
+                    }) {
                         Icon(Icons.Rounded.Close, contentDescription = strings.clear)
                     }
                 }
@@ -81,6 +85,7 @@ fun SearchScreen(state: AppState) {
                         onClick = {
                             query = entry
                             submitted = entry
+                            state.searchQuery = entry
                         },
                         label = { Text(entry, fontWeight = FontWeight.Normal) },
                         modifier = Modifier.padding(end = 8.dp)

@@ -66,15 +66,20 @@ fun ItemScreen(state: AppState, item: EchoMediaItem) {
         is Album -> CollectionScreen(
             state = state,
             item = item,
-            title = item.title,
-            subtitle = item.artists.joinToString(", ") { it.name },
-            description = item.description,
-            cover = item.cover,
-            meta = buildMeta(
-                item.releaseDate?.let { it.year.toString() },
-                item.trackCount?.let { UiStrings.s.trackCount(it) },
-                formatDuration(item.duration)
-            ),
+            headerOf = { loaded ->
+                val src = loaded ?: item
+                CollectionHeader(
+                    title = src.title,
+                    subtitle = src.artists.joinToString(", ") { it.name },
+                    description = src.description,
+                    cover = src.cover,
+                    meta = buildMeta(
+                        src.releaseDate?.let { it.year.toString() },
+                        src.trackCount?.let { UiStrings.s.trackCount(it) },
+                        formatDuration(src.duration)
+                    )
+                )
+            },
             loadDetail = { state.ctx.client.albumDetail(item) },
             loadTracks = { state.ctx.client.albumTrackPager(item).loadAll() },
             loadShelves = { state.ctx.client.albumShelves(item) },
@@ -84,14 +89,19 @@ fun ItemScreen(state: AppState, item: EchoMediaItem) {
         is Playlist -> CollectionScreen(
             state = state,
             item = item,
-            title = item.title,
-            subtitle = item.authors.joinToString(", ") { it.name },
-            description = item.description,
-            cover = item.cover,
-            meta = buildMeta(
-                item.trackCount?.let { UiStrings.s.trackCount(it) },
-                formatDuration(item.duration)
-            ),
+            headerOf = { loaded ->
+                val src = loaded ?: item
+                CollectionHeader(
+                    title = src.title,
+                    subtitle = src.authors.joinToString(", ") { it.name },
+                    description = src.description,
+                    cover = src.cover,
+                    meta = buildMeta(
+                        src.trackCount?.let { UiStrings.s.trackCount(it) },
+                        formatDuration(src.duration)
+                    )
+                )
+            },
             loadDetail = { state.ctx.client.playlistDetail(item) },
             loadTracks = { state.ctx.client.playlistTrackPager(item).loadAll() },
             loadShelves = { state.ctx.client.playlistShelves(item) },
@@ -117,10 +127,16 @@ fun ItemScreen(state: AppState, item: EchoMediaItem) {
             }
             EmptyBox(UiStrings.s.playingNow(item.title))
         }
-
-        else -> EmptyBox(UiStrings.s.unsupportedContent)
     }
 }
+
+private data class CollectionHeader(
+    val title: String,
+    val subtitle: String?,
+    val description: String?,
+    val cover: ImageHolder?,
+    val meta: String?
+)
 
 private fun buildMeta(vararg parts: String?): String =
     parts.filterNotNull().filter { it.isNotBlank() }.joinToString(" • ")
@@ -198,11 +214,7 @@ private fun ArtistScreen(state: AppState, artist: Artist) {
 private fun <T> CollectionScreen(
     state: AppState,
     item: EchoMediaItem,
-    title: String,
-    subtitle: String?,
-    description: String?,
-    cover: ImageHolder?,
-    meta: String?,
+    headerOf: (T?) -> CollectionHeader,
     loadDetail: suspend () -> T,
     loadTracks: suspend () -> List<Track>,
     loadShelves: suspend () -> List<dev.brahmkshatriya.echo.common.models.Shelf>,
@@ -211,6 +223,7 @@ private fun <T> CollectionScreen(
     val detail = rememberLoader(item.id) { runCatching { loadDetail() }.getOrNull() }
     val tracks = rememberLoader(item.id) { loadTracks() }
     val shelves = rememberLoader(item.id) { runCatching { loadShelves() }.getOrDefault(emptyList()) }
+    val header = headerOf(detail.data)
 
     val list = tracks.data ?: emptyList()
     val scope = rememberCoroutineScope()
@@ -230,23 +243,26 @@ private fun <T> CollectionScreen(
     ) {
         item { BackRow(state) }
         item {
+            val isCollectionCurrent = shown.any { it.id == state.ctx.player.current?.id }
             DetailHeader(
-                title = title,
-                subtitle = subtitle,
-                description = description,
-                cover = cover,
+                title = header.title,
+                subtitle = header.subtitle,
+                description = header.description,
+                cover = header.cover,
                 round = false,
-                meta = meta,
+                meta = header.meta,
                 actions = {
                     PlayButton(
-                        onClick = { playAll(state, shown) },
-                        isPlaying = state.ctx.player.isPlaying &&
-                            shown.any { it.id == state.ctx.player.current?.id }
+                        onClick = {
+                            if (isCollectionCurrent) state.ctx.player.togglePlayPause()
+                            else playAll(state, shown)
+                        },
+                        isPlaying = state.ctx.player.isPlaying && isCollectionCurrent
                     )
                     Spacer(Modifier.width(10.dp))
                     IconButton(onClick = {
                         if (shown.isEmpty()) return@IconButton
-                        state.ctx.player.toggleShuffle()
+                        state.ctx.player.applyShuffleMode(true)
                         playTrack(state, shown.random(), shown)
                     }) {
                         Icon(Icons.Rounded.Shuffle, contentDescription = UiStrings.s.shuffle)
@@ -287,6 +303,7 @@ private fun <T> CollectionScreen(
                         )
                     }
                     IconButton(onClick = {
+                        if (list.isEmpty()) return@IconButton
                         list.forEach { state.ctx.downloads.download(it) }
                         state.showToast(UiStrings.s.downloading(list.size))
                     }) {

@@ -283,16 +283,23 @@ fun SaveToPlaylistDialog(state: AppState, track: Track, onDismiss: () -> Unit) {
     val strings = UiStrings.s
     val scope = rememberCoroutineScope()
     var creating by remember { mutableStateOf(false) }
+    var busy by remember { mutableStateOf(false) }
     var name by remember { mutableStateOf("") }
     val playlists = rememberLoader(track.id) { state.ctx.client.editablePlaylists(track) }
     val list = playlists.data
 
     fun add(playlist: Playlist) {
+        if (busy) return
+        busy = true
         scope.launch {
-            val result = runCatching { state.ctx.client.addToPlaylist(playlist, listOf(track)) }
-            result.onFailure { state.showToast(strings.error(it.message)) }
-            result.onSuccess { state.showToast(strings.addedToPlaylist(playlist.title)) }
-            onDismiss()
+            try {
+                val result = runCatching { state.ctx.client.addToPlaylist(playlist, listOf(track)) }
+                result.onFailure { state.showToast(strings.error(it.message)) }
+                result.onSuccess { state.showToast(strings.addedToPlaylist(playlist.title)) }
+                onDismiss()
+            } finally {
+                busy = false
+            }
         }
     }
 
@@ -313,7 +320,8 @@ fun SaveToPlaylistDialog(state: AppState, track: Track, onDismiss: () -> Unit) {
                             PlaylistPickRow(
                                 title = playlist.title,
                                 subtitle = playlist.trackCount?.let { strings.trackCount(it) },
-                                alreadyContains = contains
+                                alreadyContains = contains,
+                                enabled = !busy
                             ) { add(playlist) }
                         }
                     }
@@ -339,24 +347,35 @@ fun SaveToPlaylistDialog(state: AppState, track: Track, onDismiss: () -> Unit) {
         confirmButton = {
             if (creating) {
                 TextButton(
-                    enabled = name.isNotBlank(),
+                    enabled = !busy && name.isNotBlank(),
                     onClick = {
+                        if (busy) return@TextButton
+                        busy = true
                         scope.launch {
-                            val result = runCatching {
-                                val created = state.ctx.client.createPlaylist(name.trim())
-                                state.ctx.client.addToPlaylist(created, listOf(track))
-                                created
+                            try {
+                                val result = runCatching {
+                                    val created = state.ctx.client.createPlaylist(name.trim())
+                                    state.ctx.client.addToPlaylist(created, listOf(track))
+                                    created
+                                }
+                                result.onFailure { state.showToast(strings.error(it.message)) }
+                                result.onSuccess {
+                                    state.showToast(strings.addedToPlaylist(it.title))
+                                }
+                                onDismiss()
+                            } finally {
+                                busy = false
                             }
-                            result.onFailure { state.showToast(strings.error(it.message)) }
-                            result.onSuccess {
-                                state.showToast(strings.addedToPlaylist(it.title))
-                            }
-                            onDismiss()
                         }
                     }
                 ) { Text(strings.create) }
             } else {
-                TextButton(onClick = onDismiss) { Text(strings.cancel) }
+                TextButton(enabled = !busy, onClick = onDismiss) { Text(strings.cancel) }
+            }
+        },
+        dismissButton = {
+            if (creating) {
+                TextButton(enabled = !busy, onClick = { creating = false }) { Text(strings.cancel) }
             }
         }
     )
@@ -367,13 +386,14 @@ private fun PlaylistPickRow(
     title: String,
     subtitle: String?,
     alreadyContains: Boolean,
+    enabled: Boolean = true,
     onClick: () -> Unit
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(8.dp))
-            .clickable(enabled = !alreadyContains, onClick = onClick)
+            .clickable(enabled = enabled && !alreadyContains, onClick = onClick)
             .padding(horizontal = 8.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp)

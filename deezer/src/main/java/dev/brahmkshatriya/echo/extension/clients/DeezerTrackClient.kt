@@ -23,6 +23,11 @@ import okhttp3.OkHttpClient
 class DeezerTrackClient(private val deezerExtension: DeezerExtension, private val api: DeezerApi, private val parser: DeezerParser) {
 
     private val client: OkHttpClient get() = api.clientNP
+    private val streamClient: OkHttpClient by lazy {
+        api.clientNP.newBuilder()
+            .readTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
+            .build()
+    }
 
     private fun extractUrlFromJson(json: JsonObject): String? {
         val data = json["data"]?.jsonArray?.firstOrNull()?.jsonObject ?: return null
@@ -713,7 +718,7 @@ class DeezerTrackClient(private val deezerExtension: DeezerExtension, private va
                 streamProvider = Streamable.InputProvider { start, _ ->
                     val contentLength = Utils.getContentLength(resolvedStreamable.id, client)
                     Pair(
-                        AudioStreamProvider.openStream(resolvedStreamable, client, start),
+                        AudioStreamProvider.openStream(resolvedStreamable, streamClient, start),
                         contentLength - start
                     )
                 },

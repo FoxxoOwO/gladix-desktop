@@ -58,7 +58,7 @@ object Lrclib {
     private suspend fun get(path: String): String? = runCatching {
         val request = Request.Builder().url(path).header("User-Agent", USER_AGENT).build()
         Http.client.newCall(request).execute().use { response ->
-            if (response.isSuccessful) response.body?.string() else null
+            if (response.isSuccessful) response.body.string() else null
         }
     }.getOrNull()
 

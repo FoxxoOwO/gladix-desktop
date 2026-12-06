@@ -80,7 +80,9 @@ private fun AlbumsGrid(state: AppState, feed: Feed<Shelf>) {
         error = null
         runCatching { pager.next() }
             .onSuccess { page ->
-                items = items + page.items
+                val seen = items.mapTo(HashSet()) { it.id }
+                val fresh = page.items.filter { seen.add(it.id) }
+                items = items + fresh
                 finished = page.finished
             }
             .onFailure { t ->
@@ -130,7 +132,7 @@ private fun AlbumsGrid(state: AppState, feed: Feed<Shelf>) {
                 )
             }
             if (loading) item { LoadingBox() }
-            if (error != null && !loading) item { ErrorBox(error!!) { } }
+            if (error != null && !loading) item { ErrorBox(error!!) { scope.launch { loadNext() } } }
         }
     }
 }

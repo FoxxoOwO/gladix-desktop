@@ -81,7 +81,8 @@ fun HomeScreen(state: AppState) {
                         } else {
                             state.ctx.player.playList(
                                 tracks, 0,
-                                refill = { state.ctx.client.flowTracks() }
+                                refill = { state.ctx.client.flowTracks() },
+                                refillTag = FLOW
                             )
                             state.showToast(strings.radioTracks(tracks.size))
                         }

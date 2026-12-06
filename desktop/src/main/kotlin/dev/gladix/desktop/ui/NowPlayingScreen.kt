@@ -313,15 +313,15 @@ private fun LikeButton(state: AppState, track: Track) {
 private fun UpNextPane(state: AppState) {
     val player = state.ctx.player
     val queue = player.queue
-    val rest = if (player.index < 0) emptyList() else queue.drop(player.index + 1)
-    if (rest.isEmpty()) {
+    val upcoming = upNextIndices(queue.size, player.index, player.shuffle, player.shuffleOrder)
+    if (upcoming.isEmpty()) {
         EmptyBox(UiStrings.s.queueEmpty)
         return
     }
     LazyColumn(Modifier.fillMaxSize()) {
-        items(rest.size) { offset ->
-            val track = rest[offset]
-            val position = player.index + 1 + offset
+        items(upcoming.size) { offset ->
+            val position = upcoming[offset]
+            val track = queue[position]
             val isCurrent = position == player.index
             TrackRow(
                 track = track,
@@ -335,11 +335,31 @@ private fun UpNextPane(state: AppState) {
     }
 }
 
+internal fun upNextIndices(
+    queueSize: Int,
+    currentIndex: Int,
+    shuffle: Boolean,
+    shuffleOrder: List<Int>
+): List<Int> {
+    if (currentIndex !in 0 until queueSize || queueSize <= 0) return emptyList()
+    if (shuffle && shuffleOrder.isNotEmpty()) {
+        val pos = shuffleOrder.indexOf(currentIndex)
+        return if (pos >= 0) {
+            shuffleOrder.drop(pos + 1).filter { it in 0 until queueSize }
+        } else {
+            emptyList()
+        }
+    }
+    return ((currentIndex + 1) until queueSize).toList()
+}
+
 @Composable
 private fun InfoPane(state: AppState, track: Track) {
     val strings = UiStrings.s
     val album = track.album
     val quality = state.ctx.player.streamQuality
+    @Suppress("UNUSED_EXPRESSION")
+    state.ctx.downloads.version
     val downloaded = state.ctx.downloads.entry(track.id)
 
     Column(Modifier.fillMaxSize().padding(end = 8.dp)) {

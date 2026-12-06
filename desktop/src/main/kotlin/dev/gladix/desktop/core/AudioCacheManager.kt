@@ -5,10 +5,14 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import java.io.File
+import java.io.IOException
 import java.io.InputStream
+import java.io.RandomAccessFile
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 /**
  * Manages caching of decrypted audio streams on disk with LRU eviction
@@ -115,7 +119,8 @@ class AudioCacheManager(
 
     /**
      * Opens stream for track. If cached, opens local file.
-     * Otherwise streams from network while spooling into cache (if enabled).
+     * Otherwise spools from network in the background into a local file so
+     * pauses and brief CDN hiccups do not stall playback.
      */
     suspend fun openStream(track: Track): InputStream {
         val cached = getCached(track.id)
@@ -125,10 +130,17 @@ class AudioCacheManager(
 
         val originalStream = client.openStream(track)
         if (maxSizeBytes <= 0) {
-            return originalStream.buffered(64 * 1024)
+            val tempFile = runCatching {
+                File.createTempFile("gladix-spool-", ".part", dir)
+            }.getOrNull() ?: return originalStream.buffered(64 * 1024)
+            return spoolStream(
+                key = null,
+                partFile = tempFile,
+                upstream = originalStream,
+                persistOnComplete = false
+            ).buffered(64 * 1024)
         }
 
-        // Return a tee-ing stream that writes to cache file in background or during read
         return wrapTeeStream(cacheKey(track.id), originalStream).buffered(64 * 1024)
     }
 
@@ -137,106 +149,165 @@ class AudioCacheManager(
             // Already caching this track in another stream
             return upstream
         }
-
         val partFile = File(dir, "$key.part")
+        return spoolStream(
+            key = key,
+            partFile = partFile,
+            upstream = upstream,
+            persistOnComplete = true
+        )
+    }
+
+    private fun spoolStream(
+        key: String?,
+        partFile: File,
+        upstream: InputStream,
+        persistOnComplete: Boolean
+    ): InputStream {
         val outStream = runCatching { partFile.outputStream() }.getOrNull()
         if (outStream == null) {
-            inFlight.remove(key)
+            if (key != null) inFlight.remove(key)
+            return upstream
+        }
+        val raf = runCatching { RandomAccessFile(partFile, "r") }.getOrNull()
+        if (raf == null) {
+            runCatching { outStream.close() }
+            runCatching { partFile.delete() }
+            if (key != null) inFlight.remove(key)
             return upstream
         }
 
+        val lock = ReentrantLock()
+        val dataAvailable = lock.newCondition()
+        var writtenBytes = 0L
+        var producerDone = false
+        var producerError: Throwable? = null
+        var readerClosed = false
+        var cancelledByReader = false
+        var finalized = false
+
+        fun tryFinalize() {
+            val shouldFinalize = lock.withLock {
+                if (finalized || !producerDone || !readerClosed) {
+                    false
+                } else {
+                    finalized = true
+                    true
+                }
+            }
+            if (!shouldFinalize) return
+            try {
+                if (persistOnComplete && !cancelledByReader && producerError == null && writtenBytes > 1024) {
+                    val ext = detectExtension(partFile)
+                    val targetFile = File(dir, "$key.$ext")
+                    Files.move(
+                        partFile.toPath(),
+                        targetFile.toPath(),
+                        StandardCopyOption.REPLACE_EXISTING
+                    )
+                    targetFile.setLastModified(System.currentTimeMillis())
+                    evictIfNeeded()
+                } else {
+                    runCatching { partFile.delete() }
+                }
+            } catch (_: Exception) {
+                runCatching { partFile.delete() }
+            } finally {
+                if (key != null) inFlight.remove(key)
+            }
+        }
+
+        val producerJob = scope.launch(Dispatchers.IO) {
+            try {
+                val buf = ByteArray(64 * 1024)
+                while (true) {
+                    val read = upstream.read(buf)
+                    if (read < 0) break
+                    if (read == 0) continue
+                    outStream.write(buf, 0, read)
+                    outStream.flush()
+                    lock.withLock {
+                        writtenBytes += read
+                        dataAvailable.signalAll()
+                    }
+                }
+            } catch (t: Throwable) {
+                lock.withLock {
+                    producerError = t
+                    dataAvailable.signalAll()
+                }
+            } finally {
+                runCatching { outStream.flush() }
+                runCatching { outStream.close() }
+                runCatching { upstream.close() }
+                lock.withLock {
+                    producerDone = true
+                    dataAvailable.signalAll()
+                }
+                tryFinalize()
+            }
+        }
+
         return object : InputStream() {
-            private var bytesWritten = 0L
-            private var writeFailed = false
-            private var completed = false
-            private var closed = false
-            private var finalizing = false
+            private var readPos = 0L
+            private val oneByte = ByteArray(1)
 
             override fun read(): Int {
-                val b = upstream.read()
-                if (b >= 0) {
-                    if (!writeFailed) {
-                        try {
-                            outStream.write(b)
-                            bytesWritten++
-                        } catch (e: Exception) {
-                            writeFailed = true
-                            closeOutQuietly()
-                        }
-                    }
-                } else if (!completed) {
-                    completed = true
-                    finalizeCache()
-                }
-                return b
+                val n = read(oneByte, 0, 1)
+                return if (n < 0) -1 else oneByte[0].toInt() and 0xFF
             }
 
             override fun read(b: ByteArray, off: Int, len: Int): Int {
-                val n = upstream.read(b, off, len)
-                if (n > 0) {
-                    if (!writeFailed) {
+                if (len == 0) return 0
+                val available: Int
+                lock.withLock {
+                    while (true) {
+                        if (readerClosed) throw IOException("Stream closed")
+                        val unread = writtenBytes - readPos
+                        if (unread > 0) {
+                            available = minOf(len.toLong(), unread).toInt()
+                            break
+                        }
+                        val err = producerError
+                        if (err != null) {
+                            throw (err as? IOException ?: IOException("Audio stream interrupted", err))
+                        }
+                        if (producerDone) {
+                            return -1
+                        }
                         try {
-                            outStream.write(b, off, n)
-                            bytesWritten += n
-                        } catch (e: Exception) {
-                            writeFailed = true
-                            closeOutQuietly()
+                            dataAvailable.await()
+                        } catch (ie: InterruptedException) {
+                            Thread.currentThread().interrupt()
+                            throw IOException("Interrupted while waiting for audio data", ie)
                         }
                     }
-                } else if (n < 0 && !completed) {
-                    completed = true
-                    finalizeCache()
+                }
+                val n = raf.read(b, off, available)
+                if (n > 0) {
+                    readPos += n
                 }
                 return n
             }
 
             override fun close() {
-                if (closed) return
-                closed = true
-                try {
-                    upstream.close()
-                } finally {
-                    closeOutQuietly()
-                    if (!finalizing) {
-                        inFlight.remove(key)
-                    }
-                    if (!completed || writeFailed) {
-                        // Incomplete or failed stream read, discard part file
-                        runCatching { partFile.delete() }
+                val alreadyClosed = lock.withLock {
+                    if (readerClosed) {
+                        true
+                    } else {
+                        readerClosed = true
+                        if (!producerDone) cancelledByReader = true
+                        dataAvailable.signalAll()
+                        false
                     }
                 }
-            }
-
-            private fun closeOutQuietly() {
-                runCatching { outStream.flush() }
-                runCatching { outStream.close() }
-            }
-
-            private fun finalizeCache() {
-                closeOutQuietly()
-                if (!writeFailed && bytesWritten > 1024) { // Only keep if non-trivial audio was read
-                    finalizing = true
-                    scope.launch(Dispatchers.IO) {
-                        try {
-                            val ext = detectExtension(partFile)
-                            val targetFile = File(dir, "$key.$ext")
-                            Files.move(
-                                partFile.toPath(),
-                                targetFile.toPath(),
-                                StandardCopyOption.REPLACE_EXISTING
-                            )
-                            targetFile.setLastModified(System.currentTimeMillis())
-                            evictIfNeeded()
-                        } catch (e: Exception) {
-                            runCatching { partFile.delete() }
-                        } finally {
-                            inFlight.remove(key)
-                        }
-                    }
-                } else {
-                    inFlight.remove(key)
-                    runCatching { partFile.delete() }
+                if (alreadyClosed) return
+                runCatching { raf.close() }
+                if (!lock.withLock { producerDone }) {
+                    producerJob.cancel()
+                    runCatching { upstream.close() }
                 }
+                tryFinalize()
             }
         }
     }

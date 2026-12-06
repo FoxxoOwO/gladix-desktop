@@ -9,11 +9,11 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.QueueMusic
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.LibraryMusic
-import androidx.compose.material.icons.rounded.QueueMusic
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.Icon
@@ -45,7 +45,7 @@ private fun navEntries(s: Strings) = listOf(
     NavEntry(Page.Library, s.navLibrary, Icons.Rounded.LibraryMusic),
     NavEntry(Page.Downloads, s.navDownloads, Icons.Rounded.Download),
     NavEntry(Page.History, s.navHistory, Icons.Rounded.History),
-    NavEntry(Page.Queue, s.navQueue, Icons.Rounded.QueueMusic),
+    NavEntry(Page.Queue, s.navQueue, Icons.AutoMirrored.Rounded.QueueMusic),
     NavEntry(Page.Settings, s.navSettings, Icons.Rounded.Settings)
 )
 
@@ -59,6 +59,14 @@ fun App(state: AppState) {
         if (message != null) {
             snackbar.showSnackbar(message)
             state.toast = null
+        }
+    }
+
+    val playerError = state.ctx.player.error
+    LaunchedEffect(playerError) {
+        if (playerError != null) {
+            state.showToast(playerError)
+            state.ctx.player.clearError()
         }
     }
 

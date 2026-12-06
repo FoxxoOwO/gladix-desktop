@@ -237,7 +237,7 @@ class WindowsMediaSession(
             // rejects (and then waits for it forever). We set the thumbnail
             // through the raw adapter with a real path instead.
             control.mediaProperties = JMTCMusicProperties(
-                track.title ?: "",
+                track.title,
                 track.artists.joinToString(", ") { it.name },
                 album?.title ?: "",
                 album?.artists?.joinToString(", ") { it.name } ?: "",
@@ -348,7 +348,7 @@ class WindowsMediaSession(
             }.build()
             Http.client.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) return null
-                val bytes = response.body?.bytes() ?: return null
+                val bytes = response.body.bytes()
                 val extension = when {
                     bytes.size > 8 && bytes[0] == 0x89.toByte() && bytes[1] == 0x50.toByte() -> "png"
                     bytes.size > 12 && String(bytes, 0, 4, Charsets.US_ASCII) == "RIFF" -> "webp"
