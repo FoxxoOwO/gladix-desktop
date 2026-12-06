@@ -11,6 +11,7 @@ import dev.gladix.desktop.core.Http
 import dev.gladix.desktop.core.Images
 import dev.gladix.desktop.core.PrefsSettings
 import dev.gladix.desktop.core.player.RepeatMode
+import dev.gladix.desktop.core.safeFileStem
 import dev.gladix.desktop.ui.text.UiStrings
 import io.github.selemba1000.JMTC
 import io.github.selemba1000.JMTCEnabledButtons
@@ -128,8 +129,10 @@ class WindowsMediaSession(
         currentTrackId = track.id
         lastPosition = -1L
         lastDuration = track.duration ?: 0L
-        val art = coverFile(track)
-        executor.execute { publishTrack(track, art, isPlaying) }
+        executor.execute {
+            val art = coverFile(track)
+            publishTrack(track, art, isPlaying)
+        }
     }
 
     override fun onPlayingChanged(isPlaying: Boolean) {
@@ -335,7 +338,7 @@ class WindowsMediaSession(
     private fun coverFile(track: Track): File? = runCatching {
         val url = Images.urlOf(track.cover) ?: return null
         val headers = Images.headersOf(track.cover)
-        val stem = "smtc-${track.id.hashCode()}"
+        val stem = "smtc-${safeFileStem(track.id)}"
         val existing = IMAGE_EXTENSIONS
             .map { File(AppPaths.images, "$stem.$it") }
             .firstOrNull { it.isFile && it.length() > 0 }
@@ -359,7 +362,7 @@ class WindowsMediaSession(
         artFile?.takeIf { it != file }?.delete()
         artFile = file
         file
-    }.onFailure { fail(it) }.getOrNull()
+    }.getOrNull()
 
     private fun fail(t: Throwable) {
         available = false

@@ -10,21 +10,21 @@ import okhttp3.internal.closeQuietly
 import java.io.BufferedInputStream
 import java.io.FilterInputStream
 import java.io.InputStream
-import java.util.Collections
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicBoolean
 
 object AudioStreamProvider {
 
-    private val bufferPool = Collections.synchronizedList(
-        mutableListOf<ByteArray>()
-    )
+    private val bufferPool = ConcurrentLinkedQueue<ByteArray>()
 
-    private fun getBuffer(size: Int): ByteArray {
-        return bufferPool.removeFirstOrNull() ?: ByteArray(size)
+    internal fun getBuffer(size: Int): ByteArray {
+        val pooled = bufferPool.poll()
+        return if (pooled != null && pooled.size >= size) pooled else ByteArray(size)
     }
 
-    private fun returnBuffer(buffer: ByteArray) {
+    internal fun returnBuffer(buffer: ByteArray) {
         if (bufferPool.size < 10) {
-            bufferPool.add(buffer)
+            bufferPool.offer(buffer)
         }
     }
 
@@ -65,6 +65,7 @@ object AudioStreamProvider {
             private var blockCounter = alignedStart / blockSize
             private var toDrop = dropBytes
             private val tempBuffer = getBuffer(blockSize.toInt())
+            private val closed = AtomicBoolean(false)
 
             override fun read(buf: ByteArray, off: Int, len: Int): Int {
                 while (true) {
@@ -95,8 +96,13 @@ object AudioStreamProvider {
             }
 
             override fun close() {
-                super.close()
-                returnBuffer(tempBuffer)
+                if (closed.compareAndSet(false, true)) {
+                    try {
+                        super.close()
+                    } finally {
+                        returnBuffer(tempBuffer)
+                    }
+                }
             }
 
         }, blockSize.toInt() * 4)

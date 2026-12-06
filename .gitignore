@@ -24,3 +24,4 @@ release/*.zip
 !gradle.properties
 !gradle/wrapper/gradle-wrapper.properties
 *.log
+*.eapk

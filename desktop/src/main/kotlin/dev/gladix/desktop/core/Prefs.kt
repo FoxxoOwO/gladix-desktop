@@ -2,7 +2,11 @@ package dev.gladix.desktop.core
 
 import dev.brahmkshatriya.echo.common.settings.Settings
 import kotlinx.serialization.json.Json
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 
 /**
  * Root folder for all app data: %APPDATA%/Gladix on Windows.
@@ -50,8 +54,12 @@ class PrefsSettings(val file: File = AppPaths.settingsFile) : Settings {
     }
 
     private fun save() {
-        file.parentFile?.mkdirs()
-        file.outputStream().use { props.store(it, "Gladix settings") }
+        val bytes = ByteArrayOutputStream().use { out ->
+            props.store(out, "Gladix settings")
+            out.toByteArray()
+        }
+        atomicWriteBytes(file, bytes)
+        CredentialVault.restrictOwnerOnly(file)
     }
 
     private fun set(key: String, value: String?) {
@@ -146,12 +154,37 @@ inline fun <reified T> readJsonFile(file: File, default: T): T {
     return runCatching { AppJson.decodeFromString<T>(file.readText()) }.getOrDefault(default)
 }
 
+fun atomicWriteBytes(file: File, bytes: ByteArray) {
+    val parent = file.parentFile?.apply { mkdirs() }
+    val tmp = File.createTempFile(file.name, ".tmp", parent)
+    try {
+        tmp.writeBytes(bytes)
+        try {
+            Files.move(
+                tmp.toPath(),
+                file.toPath(),
+                StandardCopyOption.REPLACE_EXISTING,
+                StandardCopyOption.ATOMIC_MOVE
+            )
+        } catch (_: AtomicMoveNotSupportedException) {
+            Files.move(
+                tmp.toPath(),
+                file.toPath(),
+                StandardCopyOption.REPLACE_EXISTING
+            )
+        }
+    } catch (t: Throwable) {
+        runCatching { tmp.delete() }
+        throw t
+    }
+}
+
+fun atomicWriteText(file: File, text: String) {
+    atomicWriteBytes(file, text.toByteArray(Charsets.UTF_8))
+}
+
 inline fun <reified T> writeJsonFile(file: File, value: T) {
     runCatching {
-        file.parentFile?.mkdirs()
-        val tmp = File(file.parentFile, file.name + ".tmp")
-        tmp.writeText(AppJson.encodeToString(value))
-        if (file.exists()) file.delete()
-        tmp.renameTo(file)
+        atomicWriteText(file, AppJson.encodeToString(value))
     }
 }

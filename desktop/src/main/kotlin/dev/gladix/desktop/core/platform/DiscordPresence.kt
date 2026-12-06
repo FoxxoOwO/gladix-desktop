@@ -1,5 +1,8 @@
 package dev.gladix.desktop.core.platform
 
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import dev.brahmkshatriya.echo.common.models.Track
 import dev.gladix.desktop.core.AppVersion
 import dev.gladix.desktop.core.player.RepeatMode
@@ -17,10 +20,13 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
+import java.io.Closeable
 import java.io.File
 import java.io.RandomAccessFile
+import java.net.UnixDomainSocketAddress
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.channels.SocketChannel
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -78,13 +84,11 @@ class DiscordPresence(
     private var lastPushAt = 0L
 
     /** True while a handshake completed and the pipe is still open. */
-    @Volatile
-    var isConnected: Boolean = false
+    var isConnected by mutableStateOf(false)
         private set
 
     /** Last protocol error Discord reported, for the settings screen. */
-    @Volatile
-    var lastError: String? = null
+    var lastError by mutableStateOf<String?>(null)
         private set
 
     // ------------------------------------------------------------ lifecycle
@@ -117,6 +121,8 @@ class DiscordPresence(
     private fun stop() {
         job?.cancel()
         job = null
+        runCatching { currentChannel?.close() }
+        currentChannel = null
         activity = null
         pushedSignature = null
         isConnected = false
@@ -166,12 +172,36 @@ class DiscordPresence(
 
     // ---------------------------------------------------------------- wire
 
+    internal interface IpcTransport : Closeable {
+        fun read(buf: ByteArray, off: Int, len: Int): Int
+        fun write(bytes: ByteArray)
+    }
+
+    private class WindowsPipeTransport(private val raf: RandomAccessFile) : IpcTransport {
+        override fun read(buf: ByteArray, off: Int, len: Int): Int = raf.read(buf, off, len)
+        override fun write(bytes: ByteArray) {
+            synchronized(this) { raf.write(bytes) }
+        }
+        override fun close() = raf.close()
+    }
+
+    private class UnixSocketTransport(private val ch: SocketChannel) : IpcTransport {
+        override fun read(buf: ByteArray, off: Int, len: Int): Int = ch.read(ByteBuffer.wrap(buf, off, len))
+        override fun write(bytes: ByteArray) {
+            synchronized(this) {
+                val bb = ByteBuffer.wrap(bytes)
+                while (bb.hasRemaining()) ch.write(bb)
+            }
+        }
+        override fun close() = ch.close()
+    }
+
     /**
      * Connects to the first free Discord pipe and pushes activity changes until
      * the connection drops. Returns true when it stayed connected for a while,
      * which the caller uses to decide whether to back off.
      */
-    private fun serve(): Boolean {
+    private suspend fun serve(): Boolean {
         val id = clientId().trim()
         if (id.isEmpty() || id == "0") return false
 
@@ -210,7 +240,7 @@ class DiscordPresence(
                         lastPushAt = now
                     }
                 }
-                Thread.sleep(2_000)
+                delay(2_000)
             }
             alive.set(false)
             return System.currentTimeMillis() - startedAt > 10_000
@@ -226,7 +256,7 @@ class DiscordPresence(
     }
 
     /** Reads frames from Discord until the pipe closes. */
-    private fun readLoop(channel: RandomAccessFile, alive: AtomicBoolean) {
+    private fun readLoop(channel: IpcTransport, alive: AtomicBoolean) {
         val header = ByteArray(8)
         while (enabled && alive.get()) {
             if (!readFully(channel, header)) return
@@ -240,7 +270,7 @@ class DiscordPresence(
         }
     }
 
-    private fun readFully(channel: RandomAccessFile, target: ByteArray): Boolean {
+    private fun readFully(channel: IpcTransport, target: ByteArray): Boolean {
         var offset = 0
         while (offset < target.size) {
             val read = channel.read(target, offset, target.size - offset)
@@ -250,7 +280,7 @@ class DiscordPresence(
         return true
     }
 
-    private fun handleFrame(channel: RandomAccessFile, opcode: Int, payload: String) {
+    internal fun handleFrame(channel: IpcTransport, opcode: Int, payload: String) {
         when (opcode) {
             // READY: the handshake was accepted.
             1 -> {
@@ -264,9 +294,9 @@ class DiscordPresence(
                 lastError = parse(payload)?.string("message") ?: payload.take(200)
                 isConnected = false
             }
-            // Server ping; answer so Discord keeps the session alive.
+            // Server ping; answer with opcode 5 (PONG) so Discord keeps the session alive.
             4 -> runCatching {
-                write(channel, 1, buildJsonObject { put("cmd", "PING") }.toString())
+                write(channel, 5, payload)
             }
 
             else -> Unit
@@ -277,7 +307,7 @@ class DiscordPresence(
     private fun signatureOf(a: Activity): String =
         "${a.title}|${a.artist}|${a.playing}|${a.durationMs}"
 
-    private fun pushActivity(channel: RandomAccessFile, a: Activity) {
+    private fun pushActivity(channel: IpcTransport, a: Activity) {
         // Discord renders the elapsed time itself from these timestamps, which
         // is why the position anchor matters and positions are not re-sent.
         val start = a.positionAnchor - a.positionMs
@@ -306,7 +336,7 @@ class DiscordPresence(
         write(channel, 1, json.toString())
     }
 
-    private fun clearActivity(channel: RandomAccessFile) {
+    private fun clearActivity(channel: IpcTransport) {
         val json = buildJsonObject {
             put("cmd", "SET_ACTIVITY")
             putJsonObject("args") {
@@ -319,7 +349,7 @@ class DiscordPresence(
         pushedSignature = null
     }
 
-    private fun write(channel: RandomAccessFile, opcode: Int, payload: String) {
+    private fun write(channel: IpcTransport, opcode: Int, payload: String) {
         val bytes = payload.toByteArray(Charsets.UTF_8)
         val header = ByteBuffer.allocate(8)
             .order(ByteOrder.LITTLE_ENDIAN)
@@ -327,12 +357,12 @@ class DiscordPresence(
             .putInt(bytes.size)
             .array()
         // One write keeps header and body adjacent from Discord's point of view.
-        synchronized(channel) { channel.write(header + bytes) }
+        channel.write(header + bytes)
     }
 
-    /** Ping replies come from the reader thread, which has no channel handle. */
+    /** Active transport so [stop] can close it immediately. */
     @Volatile
-    private var currentChannel: RandomAccessFile? = null
+    private var currentChannel: IpcTransport? = null
 
     private fun parse(payload: String): JsonObject? =
         runCatching { Json.parseToJsonElement(payload) as? JsonObject }.getOrNull()
@@ -341,21 +371,27 @@ class DiscordPresence(
         runCatching { this[key]?.jsonPrimitive?.contentOrNull }.getOrNull()
 
     /** The pipe Discord listens on: `discord-ipc-0` … `discord-ipc-9`. */
-    private fun openPipe(): RandomAccessFile? {
+    private fun openPipe(): IpcTransport? {
+        val isWindows = System.getProperty("os.name").lowercase().contains("win")
         for (index in 0..9) {
-            val path = pipePath(index) ?: continue
-            val handle = runCatching { RandomAccessFile(path, "rw") }.getOrNull()
-            if (handle != null) {
-                currentChannel = handle
-                return handle
+            val path = pipePath(index, isWindows) ?: continue
+            val transport: IpcTransport? = runCatching {
+                if (isWindows) {
+                    WindowsPipeTransport(RandomAccessFile(path, "rw"))
+                } else {
+                    UnixSocketTransport(SocketChannel.open(UnixDomainSocketAddress.of(path)))
+                }
+            }.getOrNull()
+            if (transport != null) {
+                currentChannel = transport
+                return transport
             }
         }
         currentChannel = null
         return null
     }
 
-    private fun pipePath(index: Int): String? {
-        val isWindows = System.getProperty("os.name").lowercase().contains("win")
+    private fun pipePath(index: Int, isWindows: Boolean): String? {
         if (isWindows) return "\\\\.\\pipe\\discord-ipc-$index"
         val base = System.getenv("XDG_RUNTIME_DIR")
             ?: System.getenv("TMPDIR")

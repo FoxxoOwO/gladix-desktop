@@ -25,7 +25,7 @@ import kotlin.math.abs
 object Lrclib {
 
     private const val BASE = "https://lrclib.net/api"
-    private const val USER_AGENT = "Gladix/1.1 (Windows)"
+    private val USER_AGENT = "Gladix/${AppVersion.NAME} (${System.getProperty("os.name", "Desktop")})"
 
     private val json = Json {
         ignoreUnknownKeys = true

@@ -7,6 +7,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.InputStream
+import java.util.concurrent.atomic.AtomicInteger
 import javax.sound.sampled.AudioSystem
 import javax.sound.sampled.DataLine
 import javax.sound.sampled.FloatControl
@@ -29,12 +30,13 @@ class AudioEngine(private val scope: CoroutineScope) {
     var onError: ((Throwable) -> Unit)? = null
     var onPosition: ((Long) -> Unit)? = null
     var onPlayingChanged: ((Boolean) -> Unit)? = null
+    var onBufferingChanged: ((Boolean) -> Unit)? = null
 
     /** Called once per opened stream with the decoded format and its container. */
     var onFormat: ((StreamQuality) -> Unit)? = null
 
     private var job: Job? = null
-    private var session = 0
+    private val session = AtomicInteger(0)
 
     @Volatile private var line: SourceDataLine? = null
     @Volatile private var paused = false
@@ -53,13 +55,13 @@ class AudioEngine(private val scope: CoroutineScope) {
     /** Starts (or restarts) playback of [opener] at [startMs]. */
     fun play(opener: suspend () -> InputStream, startMs: Long = 0L) {
         this.opener = opener
-        start(startMs)
+        start(startMs, startPaused = false)
     }
 
     /** Seeks inside the current track, keeping the paused/playing state. */
     fun seekTo(ms: Long) {
         if (opener == null || job == null) return
-        start(ms)
+        start(ms, startPaused = paused)
     }
 
     fun pause() {
@@ -77,20 +79,21 @@ class AudioEngine(private val scope: CoroutineScope) {
     }
 
     fun stop() {
-        session++
+        session.incrementAndGet()
         job?.cancel()
         job = null
         closeLine()
+        onBufferingChanged?.invoke(false)
         onPlayingChanged?.invoke(false)
     }
 
-    private fun start(startMs: Long) {
+    private fun start(startMs: Long, startPaused: Boolean = false) {
         val op = opener ?: return
-        session++
-        val mySession = session
+        val mySession = session.incrementAndGet()
         job?.cancel()
         closeLine()
-        paused = false
+        paused = startPaused
+        onBufferingChanged?.invoke(true)
         job = scope.launch(Dispatchers.IO) {
             var ended = false
             try {
@@ -99,10 +102,11 @@ class AudioEngine(private val scope: CoroutineScope) {
                     ended = decode(it, startMs, mySession)
                 }
             } catch (t: Throwable) {
-                if (isActive && mySession == session) onError?.invoke(t)
+                if (isActive && mySession == session.get()) onError?.invoke(t)
             } finally {
-                if (mySession == session) {
+                if (mySession == session.get()) {
                     closeLine()
+                    onBufferingChanged?.invoke(false)
                     if (ended) {
                         onPosition?.invoke(0L)
                         onEnded?.invoke()
@@ -143,16 +147,19 @@ class AudioEngine(private val scope: CoroutineScope) {
             onError?.invoke(IllegalStateException("Audio output not supported: $pcm"))
             return false
         }
+        if (mySession != session.get()) return false
         val dataLine = AudioSystem.getLine(info) as SourceDataLine
         // Open line with a 256 KB buffer (~1.5s of 44.1kHz 16-bit stereo) to absorb jitter
         dataLine.open(pcm, 256 * 1024)
+        if (mySession != session.get()) {
+            runCatching { dataLine.close() }
+            return false
+        }
         line = dataLine
         usingGain = runCatching {
             dataLine.getControl(FloatControl.Type.MASTER_GAIN) != null
         }.getOrDefault(false)
         applyGain()
-        dataLine.start()
-        if (!paused) onPlayingChanged?.invoke(true)
 
         val buffer = ByteArray(16 * 1024)
         var frames: Long = 0
@@ -160,7 +167,7 @@ class AudioEngine(private val scope: CoroutineScope) {
 
         // Decode-and-drop forward to the requested position.
         var toSkip = targetFrames * frameSize
-        while (toSkip > 0 && mySession == session) {
+        while (toSkip > 0 && mySession == session.get()) {
             val want = min(buffer.size.toLong(), toSkip).toInt()
             val read = audio.read(buffer, 0, want)
             if (read < 0) break
@@ -168,8 +175,15 @@ class AudioEngine(private val scope: CoroutineScope) {
             frames += read / frameSize
         }
         if (startMs > 0) onPosition?.invoke(frames * 1000L / rate)
+        if (mySession != session.get()) return false
 
-        while (mySession == session) {
+        onBufferingChanged?.invoke(false)
+        if (!paused) {
+            dataLine.start()
+            onPlayingChanged?.invoke(true)
+        }
+
+        while (mySession == session.get()) {
             if (paused) {
                 delay(50)
                 continue
@@ -192,7 +206,7 @@ class AudioEngine(private val scope: CoroutineScope) {
             }
         }
 
-        if (mySession != session) return false
+        if (mySession != session.get()) return false
         runCatching { dataLine.drain() }
         return true
     }

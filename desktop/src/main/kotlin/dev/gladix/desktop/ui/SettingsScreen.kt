@@ -21,6 +21,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -35,6 +36,7 @@ import dev.gladix.desktop.core.PrefsSettings
 import dev.gladix.desktop.core.UpdateChecker
 import dev.gladix.desktop.ui.text.Lang
 import dev.gladix.desktop.ui.text.UiStrings
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
 
@@ -58,6 +60,25 @@ fun SettingsScreen(state: AppState) {
         mutableStateOf(state.ctx.cache.currentSizeBytes() / (1024L * 1024L))
     }
     var proxy by remember { mutableStateOf(settings.getStringOrDefault(PrefsSettings.KEY_PROXY, "")) }
+
+    var countryInit by remember { mutableStateOf(false) }
+    LaunchedEffect(country) {
+        if (!countryInit) { countryInit = true; return@LaunchedEffect }
+        delay(400)
+        settings.putString(PrefsSettings.KEY_COUNTRY, country)
+    }
+    var languageInit by remember { mutableStateOf(false) }
+    LaunchedEffect(language) {
+        if (!languageInit) { languageInit = true; return@LaunchedEffect }
+        delay(400)
+        settings.putString(PrefsSettings.KEY_LANGUAGE, language)
+    }
+    var proxyInit by remember { mutableStateOf(false) }
+    LaunchedEffect(proxy) {
+        if (!proxyInit) { proxyInit = true; return@LaunchedEffect }
+        delay(400)
+        settings.putString(PrefsSettings.KEY_PROXY, proxy)
+    }
 
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
         ScreenTitle(strings.settingsTitle)
@@ -217,20 +238,14 @@ fun SettingsScreen(state: AppState) {
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 OutlinedTextField(
                     value = country,
-                    onValueChange = {
-                        country = it
-                        settings.putString(PrefsSettings.KEY_COUNTRY, it)
-                    },
+                    onValueChange = { country = it },
                     label = { Text(strings.countryLabel) },
                     singleLine = true,
                     modifier = Modifier.weight(1f).typingField()
                 )
                 OutlinedTextField(
                     value = language,
-                    onValueChange = {
-                        language = it
-                        settings.putString(PrefsSettings.KEY_LANGUAGE, it)
-                    },
+                    onValueChange = { language = it },
                     label = { Text(strings.deezerLanguageLabel) },
                     singleLine = true,
                     modifier = Modifier.weight(1f).typingField()
@@ -239,10 +254,7 @@ fun SettingsScreen(state: AppState) {
             Spacer(Modifier.height(10.dp))
             OutlinedTextField(
                 value = proxy,
-                onValueChange = {
-                    proxy = it
-                    settings.putString(PrefsSettings.KEY_PROXY, it)
-                },
+                onValueChange = { proxy = it },
                 label = { Text(strings.proxyLabel) },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth().typingField()
@@ -340,6 +352,16 @@ fun SettingsScreen(state: AppState) {
                     ?: PrefsSettings.DEFAULT_DISCORD_CLIENT_ID
             )
         }
+        var discordIdInit by remember { mutableStateOf(false) }
+        LaunchedEffect(discordClientId) {
+            if (!discordIdInit) { discordIdInit = true; return@LaunchedEffect }
+            delay(400)
+            settings.putString(PrefsSettings.KEY_DISCORD_CLIENT_ID, discordClientId.trim())
+            if (discordEnabled) {
+                discord.setEnabled(false)
+                discord.setEnabled(true)
+            }
+        }
         SettingsSection(strings.sectionDiscord) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
@@ -366,14 +388,7 @@ fun SettingsScreen(state: AppState) {
             Spacer(Modifier.height(12.dp))
             OutlinedTextField(
                 value = discordClientId,
-                onValueChange = {
-                    discordClientId = it
-                    settings.putString(PrefsSettings.KEY_DISCORD_CLIENT_ID, it.trim())
-                    if (discordEnabled) {
-                        discord.setEnabled(false)
-                        discord.setEnabled(true)
-                    }
-                },
+                onValueChange = { discordClientId = it },
                 label = { Text(strings.discordClientId) },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth().typingField()
@@ -485,13 +500,21 @@ fun SettingsScreen(state: AppState) {
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
 
-                    UpdateChecker.State.Downloaded -> if (updates.manualInstall) Text(
-                        strings.updateReadOnlyInstall(updates.installFolder.orEmpty()),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    ) else OutlinedButton(
-                        onClick = { updates.openDownloadFolder() }
-                    ) { Text(strings.openDownloads) }
+                    UpdateChecker.State.Downloaded -> Row(
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedButton(
+                            onClick = { updates.openDownloadFolder() }
+                        ) { Text(strings.openDownloads) }
+                        if (updates.manualInstall) {
+                            Text(
+                                strings.updateReadOnlyInstall(updates.installFolder.orEmpty()),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
 
                     UpdateChecker.State.Failed -> Text(
                         "${strings.updateFailed}: ${updates.error.orEmpty()}",
@@ -574,7 +597,7 @@ fun SettingsScreen(state: AppState) {
             )
             Spacer(Modifier.height(12.dp))
             Button(onClick = {
-                state.ctx.player.stop()
+                state.ctx.player.clearQueue()
                 state.ctx.client.logout()
                 state.backStack = emptyList()
                 state.page = Page.Home

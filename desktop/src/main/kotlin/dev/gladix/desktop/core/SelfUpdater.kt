@@ -210,7 +210,7 @@ class SelfUpdater(val installRoot: File? = InstallLocation.root) {
     }.getOrDefault(false)
 
     private fun writeScript(stagedImage: File, root: File, restart: Boolean): File {
-        val script = File.createTempFile("gladix-update", ".ps1").apply { deleteOnExit() }
+        val script = File.createTempFile("gladix-update", ".ps1")
         script.writeText(
             renderScript(
                 src = stagedImage.absolutePath,

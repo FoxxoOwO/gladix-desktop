@@ -27,10 +27,16 @@ jobs:
       tag: ${{ steps.read.outputs.tag }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
       - id: read
         shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
-          ref='${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}'
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then ref="$INPUT_TAG"; else ref="$REF_NAME"; fi
           version="${ref#v}"
           file=desktop/src/main/kotlin/dev/gladix/desktop/core/AppVersion.kt
           declared=$(grep -oP 'const val NAME = "\K[^"]+' "$file" || true)
@@ -66,6 +72,8 @@ jobs:
             launcher: Gladix.app/Contents/MacOS/Gladix
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
 
       - uses: actions/setup-java@v6
         with:
@@ -132,6 +140,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
 
       - uses: actions/download-artifact@v4
         with:

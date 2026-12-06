@@ -21,6 +21,7 @@ import dev.brahmkshatriya.echo.common.models.User
 import dev.brahmkshatriya.echo.extension.DeezerExtension
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.encodeToString
 import java.io.InputStream
 
 /**
@@ -40,11 +41,17 @@ class DeezerClient(val settings: PrefsSettings) {
         // The extension reads every setting lazily through the session singleton,
         // so settings must be installed before anything else touches the api.
         extension.setSettings(settings)
-        val saved = readJsonFile<User?>(AppPaths.userFile, null)
-        if (saved != null) {
-            user = saved
-            extension.setLoginUser(saved)
+        val raw = runCatching {
+            AppPaths.userFile.takeIf { it.isFile }?.readText(Charsets.UTF_8)
+        }.getOrNull() ?: return
+        val decoded = runCatching { CredentialVault.decodeUserJson(raw) }.getOrNull() ?: return
+        val saved = runCatching { AppJson.decodeFromString<User>(decoded) }.getOrNull() ?: return
+        val sanitized = sanitizeForStorage(saved)
+        if ((CredentialVault.isWindows && !CredentialVault.isEncrypted(raw)) || sanitized != saved) {
+            saveUser(sanitized)
         }
+        user = sanitized
+        extension.setLoginUser(sanitized)
     }
 
     fun isLoggedIn(): Boolean = user != null
@@ -67,11 +74,23 @@ class DeezerClient(val settings: PrefsSettings) {
         val first = users.firstOrNull()
             ?: throw IllegalStateException("Deezer did not return an account")
         if (first.id.isBlank()) throw IllegalStateException("Deezer returned a blank account id")
-        extension.setLoginUser(first)
-        user = first
-        writeJsonFile(AppPaths.userFile, first)
+        val sanitized = sanitizeForStorage(first)
+        extension.setLoginUser(sanitized)
+        user = sanitized
+        saveUser(sanitized)
         runCatching { extension.onExtensionSelected() }
-        return first
+        return sanitized
+    }
+
+    internal fun sanitizeForStorage(user: User): User =
+        if ("pass" in user.extras) user.copy(extras = user.extras - "pass") else user
+
+    private fun saveUser(user: User) {
+        runCatching {
+            val encoded = CredentialVault.encodeUserJson(AppJson.encodeToString(sanitizeForStorage(user)))
+            atomicWriteText(AppPaths.userFile, encoded)
+            CredentialVault.restrictOwnerOnly(AppPaths.userFile)
+        }
     }
 
     fun logout() {

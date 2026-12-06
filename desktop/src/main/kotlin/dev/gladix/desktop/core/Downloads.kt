@@ -10,6 +10,9 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import java.io.File
 import java.io.InputStream
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.security.MessageDigest
 
 @Serializable
 data class DownloadEntry(
@@ -80,21 +83,31 @@ class DownloadManager(
     }
 
     fun download(track: Track, onDone: (Result<DownloadEntry>) -> Unit = {}) {
-        if (entry(track.id) != null) {
-            onDone(Result.success(entry(track.id)!!))
+        entry(track.id)?.let { existing ->
+            onDone(Result.success(existing))
             return
         }
-        synchronized(_progress) { _progress[track.id] = 0f }
+        val alreadyDownloading = synchronized(_progress) {
+            if (_progress.containsKey(track.id)) {
+                true
+            } else {
+                _progress[track.id] = 0f
+                false
+            }
+        }
+        if (alreadyDownloading) return
         notifyChanged()
         scope.launch(Dispatchers.IO) {
             val result = runCatching {
-                val stream = client.openStream(track)
-                val tmp = File(dir, "${track.id}.part")
-                val written = stream.copyWithProgress(tmp, track.id)
+                val stem = safeFileStem(track.id)
+                val targetDir = dir.apply { mkdirs() }
+                val tmp = File(targetDir, "$stem.part")
+                val written = client.openStream(track).use { stream ->
+                    stream.copyWithProgress(tmp, track.id)
+                }
                 val ext = detectExtension(tmp)
-                val target = File(dir, "${track.id}.$ext")
-                if (target.exists()) target.delete()
-                tmp.renameTo(target)
+                val target = File(targetDir, "$stem.$ext")
+                Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
                 val entry = DownloadEntry(track, target.absolutePath, written, System.currentTimeMillis())
                 synchronized(_items) { _items[track.id] = entry }
                 persist()
@@ -117,6 +130,7 @@ class DownloadManager(
         target.outputStream().use { out ->
             val buffer = ByteArray(64 * 1024)
             var total = 0L
+            var lastNotify = 0L
             while (true) {
                 val read = read(buffer)
                 if (read < 0) break
@@ -125,6 +139,11 @@ class DownloadManager(
                 // Unknown final size: report a soft curve so the UI shows motion.
                 val soft = (1f - 1f / (1f + total / 4_000_000f)).coerceIn(0f, 0.95f)
                 synchronized(_progress) { _progress[trackId] = soft }
+                val now = System.currentTimeMillis()
+                if (now - lastNotify >= 250L) {
+                    lastNotify = now
+                    notifyChanged()
+                }
             }
             return total
         }
@@ -144,4 +163,11 @@ class DownloadManager(
             else -> "mp3"
         }
     }
+}
+
+internal fun safeFileStem(id: String): String {
+    val sanitized = id.replace(Regex("[^a-zA-Z0-9._-]"), "_").trim('.', '_')
+    if (sanitized.isNotEmpty() && sanitized != "." && sanitized != "..") return sanitized
+    val digest = MessageDigest.getInstance("SHA-256").digest(id.toByteArray(Charsets.UTF_8))
+    return digest.joinToString("") { "%02x".format(it) }.take(32)
 }

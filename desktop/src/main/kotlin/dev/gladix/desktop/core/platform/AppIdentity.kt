@@ -66,7 +66,11 @@ object AppIdentity {
             riid: Pointer,
             out: Pointer
         ): Int
+        fun CoUninitialize()
     }
+
+    private val isWindows =
+        System.getProperty("os.name").orEmpty().lowercase().contains("win")
 
     private val shell32 by lazy { Native.load("shell32", Shell32::class.java) }
     private val ole32 by lazy { Native.load("ole32", Ole32::class.java) }
@@ -76,6 +80,7 @@ object AppIdentity {
      * never throws: a failure only costs the friendly name in the shell.
      */
     fun install() {
+        if (!isWindows) return
         runCatching { shell32.SetCurrentProcessExplicitAppUserModelID(WString(APP_USER_MODEL_ID)) }
         // COM work, keep it off the UI thread.
         Thread({ runCatching { ensureStartMenuShortcut() } }, "gladix-identity").apply {
@@ -104,64 +109,75 @@ object AppIdentity {
         if (link.isFile) return
         link.parentFile?.mkdirs()
 
-        ole32.CoInitializeEx(null, 0x2) // COINIT_APARTMENTTHREADED, ignore RPC_E_CHANGED_MODE
-
-        val clsid = guid(CLSID_SHELL_LINK)
-        val iidLink = guid(IID_SHELL_LINK_W)
-        val out = Memory(Native.POINTER_SIZE.toLong())
-        val hr = ole32.CoCreateInstance(clsid, null, CLSCTX_INPROC_SERVER, iidLink, out)
-        if (hr != 0) {
-            note("CoCreateInstance failed hr=$hr")
-            return
-        }
-        val unk = out.getPointer(0) ?: return
-
+        val comHr = ole32.CoInitializeEx(null, 0x2) // COINIT_APARTMENTTHREADED, ignore RPC_E_CHANGED_MODE
+        val shouldUninit = comHr == 0 || comHr == 1
         try {
-            call(unk, SL_SET_DESCRIPTION, WString(DISPLAY_NAME))
-            call(unk, SL_SET_PATH, WString(exe.absolutePath))
-            call(unk, SL_SET_WORKING_DIRECTORY, WString(exe.parentFile.absolutePath))
-            call(unk, SL_SET_ICON_LOCATION, WString(exe.absolutePath), 0)
-
-            val store = queryInterface(unk, IID_PROPERTY_STORE)
-            if (store == null) {
-                note("QueryInterface(IPropertyStore) failed")
-            } else {
-                try {
-                    val key = Memory(20).apply {
-                        write(0, guidBytes(FMTID_APP_USER_MODEL), 0, 16)
-                        setInt(16, PID_APP_USER_MODEL_ID)
-                    }
-                    // PROPVARIANT with VT_LPWSTR: the string pointer sits at offset 8.
-                    val value = Memory(32).apply {
-                        clear()
-                        setShort(0, VT_LPWSTR.toShort())
-                        setPointer(8, Memory((APP_USER_MODEL_ID.length + 1) * 2L).apply {
-                            setWideString(0, APP_USER_MODEL_ID)
-                        })
-                    }
-                    val setHr = call(store, PS_SET_VALUE, key, value)
-                    val commitHr = if (setHr == 0L) call(store, PS_COMMIT) else -1L
-                    if (setHr != 0L || commitHr != 0L) {
-                        note("SetValue hr=$setHr commit hr=$commitHr")
-                    }
-                } finally {
-                    release(store)
-                }
+            val clsid = guid(CLSID_SHELL_LINK)
+            val iidLink = guid(IID_SHELL_LINK_W)
+            val out = Memory(Native.POINTER_SIZE.toLong())
+            val hr = ole32.CoCreateInstance(clsid, null, CLSCTX_INPROC_SERVER, iidLink, out)
+            if (hr != 0) {
+                note("CoCreateInstance failed hr=$hr")
+                return
             }
+            val unk = out.getPointer(0) ?: return
 
-            val persist = queryInterface(unk, IID_PERSIST_FILE)
-            if (persist == null) {
-                note("QueryInterface(IPersistFile) failed")
-            } else {
-                try {
-                    val saveHr = call(persist, PF_SAVE, WString(link.absolutePath), 1)
-                    if (saveHr != 0L) note("Save hr=$saveHr")
-                } finally {
-                    release(persist)
+            try {
+                call(unk, SL_SET_DESCRIPTION, WString(DISPLAY_NAME))
+                call(unk, SL_SET_PATH, WString(exe.absolutePath))
+                call(unk, SL_SET_WORKING_DIRECTORY, WString(exe.parentFile.absolutePath))
+                call(unk, SL_SET_ICON_LOCATION, WString(exe.absolutePath), 0)
+
+                val store = queryInterface(unk, IID_PROPERTY_STORE)
+                if (store == null) {
+                    note("QueryInterface(IPropertyStore) failed")
+                } else {
+                    try {
+                        val key = Memory(20).apply {
+                            write(0, guidBytes(FMTID_APP_USER_MODEL), 0, 16)
+                            setInt(16, PID_APP_USER_MODEL_ID)
+                        }
+                        val appIdMem = Memory((APP_USER_MODEL_ID.length + 1) * 2L).apply {
+                            setWideString(0, APP_USER_MODEL_ID)
+                        }
+                        // PROPVARIANT with VT_LPWSTR: the string pointer sits at offset 8.
+                        val value = Memory(32).apply {
+                            clear()
+                            setShort(0, VT_LPWSTR.toShort())
+                            setPointer(8, appIdMem)
+                        }
+                        appIdMem.use {
+                            key.use {
+                                value.use {
+                                    val setHr = call(store, PS_SET_VALUE, key, value)
+                                    val commitHr = if (setHr == 0L) call(store, PS_COMMIT) else -1L
+                                    if (setHr != 0L || commitHr != 0L) {
+                                        note("SetValue hr=$setHr commit hr=$commitHr")
+                                    }
+                                }
+                            }
+                        }
+                    } finally {
+                        release(store)
+                    }
                 }
+
+                val persist = queryInterface(unk, IID_PERSIST_FILE)
+                if (persist == null) {
+                    note("QueryInterface(IPersistFile) failed")
+                } else {
+                    try {
+                        val saveHr = call(persist, PF_SAVE, WString(link.absolutePath), 1)
+                        if (saveHr != 0L) note("Save hr=$saveHr")
+                    } finally {
+                        release(persist)
+                    }
+                }
+            } finally {
+                release(unk)
             }
         } finally {
-            release(unk)
+            if (shouldUninit) runCatching { ole32.CoUninitialize() }
         }
     }
 

@@ -5,6 +5,7 @@ import com.sun.jna.Memory
 import com.sun.jna.Native
 import com.sun.jna.Pointer
 import com.sun.jna.WString
+import com.sun.jna.ptr.IntByReference
 import com.sun.jna.win32.W32APIOptions
 import java.awt.Window
 
@@ -55,6 +56,7 @@ object WindowChrome {
     private interface User32 : Library {
         fun FindWindow(lpClassName: WString?, lpWindowName: WString?): Pointer?
         fun IsWindow(hwnd: Pointer?): Boolean
+        fun GetWindowThreadProcessId(hwnd: Pointer, lpdwProcessId: IntByReference): Int
         fun SetWindowPos(
             hwnd: Pointer,
             insertAfter: Pointer?,
@@ -67,6 +69,7 @@ object WindowChrome {
     }
 
     private val isWindows = System.getProperty("os.name").orEmpty().lowercase().contains("win")
+    private val currentPid = ProcessHandle.current().pid().toInt()
 
     /**
      * Must run on the AWT thread once the window exists — call it from a
@@ -107,13 +110,20 @@ object WindowChrome {
     private fun windowHandle(window: Window, title: String): Pointer? {
         val user32 = user32()
         val byClass = user32.FindWindow(WString("SunAwtFrame"), WString(title))
-        if (byClass != null && byClass != Pointer.NULL && user32.IsWindow(byClass)) return byClass
+        if (byClass != null && byClass != Pointer.NULL && user32.IsWindow(byClass) &&
+            belongsToCurrentProcess(user32, byClass)
+        ) return byClass
         val byTitle = user32.FindWindow(null, WString(title))
-        if (byTitle != null && byTitle != Pointer.NULL && user32.IsWindow(byTitle)) return byTitle
-        // Maximised/renamed windows still answer to the AWT class name.
-        return user32.FindWindow(WString("SunAwtFrame"), null)?.takeIf {
-            it != Pointer.NULL && user32.IsWindow(it)
-        }
+        if (byTitle != null && byTitle != Pointer.NULL && user32.IsWindow(byTitle) &&
+            belongsToCurrentProcess(user32, byTitle)
+        ) return byTitle
+        return null
+    }
+
+    private fun belongsToCurrentProcess(user32: User32, hwnd: Pointer): Boolean {
+        val pidRef = IntByReference()
+        user32.GetWindowThreadProcessId(hwnd, pidRef)
+        return pidRef.value == currentPid
     }
 
     private fun setInt(dwm: DwmApi, hwnd: Pointer, attribute: Int, value: Int) {

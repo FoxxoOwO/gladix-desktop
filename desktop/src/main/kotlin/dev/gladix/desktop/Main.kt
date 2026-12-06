@@ -31,6 +31,7 @@ import dev.gladix.desktop.ui.TypingFocus
 import dev.gladix.desktop.ui.text.Lang
 import dev.gladix.desktop.ui.text.UiStrings
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.withContext
 
 fun main() {
@@ -59,11 +60,17 @@ private fun launchUi() = application {
     // Set while a text field has the focus, so Space types instead of pausing.
     val typing = remember { TypingFocus() }
 
+    fun shutdown() {
+        runCatching { context.player.stop() }
+        runCatching { context.player.systemMedia.close() }
+        runCatching { context.scope.cancel() }
+    }
+
     // An update only installs itself once this process is gone, so it needs a
     // way to close the window from the settings screen.
     LaunchedEffect(context) {
         context.updates.onExitRequest = {
-            runCatching { context.player.stop() }
+            shutdown()
             exitApplication()
         }
     }
@@ -81,7 +88,7 @@ private fun launchUi() = application {
             )
         },
         onCloseRequest = {
-            runCatching { context.player.stop() }
+            shutdown()
             // A prepared update is swapped in after the process exits, so the
             // next start is already on the new version.
             runCatching { context.updates.applyOnExit() }

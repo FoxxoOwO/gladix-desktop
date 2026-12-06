@@ -16,7 +16,6 @@ import androidx.compose.material.icons.rounded.LibraryMusic
 import androidx.compose.material.icons.rounded.QueueMusic
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationRail
@@ -26,6 +25,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
@@ -107,7 +107,9 @@ fun App(state: AppState) {
                         NavigationRailItem(
                             selected = state.page::class == entry.page::class,
                             onClick = {
-                                if (state.page is Page.Item || state.page is Page.NowPlaying) {
+                                if (state.page is Page.Item || state.page is Page.NowPlaying ||
+                                    state.page is Page.Category || state.page is Page.All
+                                ) {
                                     state.backStack = emptyList()
                                 }
                                 state.page = entry.page
@@ -117,10 +119,7 @@ fun App(state: AppState) {
                         )
                     }
                 }
-                HorizontalDivider(
-                    modifier = Modifier.fillMaxSize(0.001f),
-                    color = MaterialTheme.colorScheme.outline
-                )
+                VerticalDivider(color = MaterialTheme.colorScheme.outline)
                 Box(Modifier.fillMaxSize()) {
                     when (val page = state.page) {
                         is Page.Home -> HomeScreen(state)

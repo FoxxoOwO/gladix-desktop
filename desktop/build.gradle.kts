@@ -10,7 +10,7 @@ plugins {
 kotlin {
     compilerOptions {
         jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_21)
-        freeCompilerArgs.add("-Xjvm-default=all")
+        freeCompilerArgs.add("-jvm-default=no-compatibility")
     }
 }
 
@@ -35,8 +35,8 @@ kotlin {
 dependencies {
     implementation(project(":deezer"))
     implementation(compose.desktop.currentOs)
-    implementation(compose.material3)
-    implementation(compose.materialIconsExtended)
+    implementation(libs.compose.material3)
+    implementation(libs.compose.material.icons.extended)
     implementation(libs.kotlinx.coroutines.swing)
     implementation("com.googlecode.soundlibs:mp3spi:1.9.5.4")
     implementation("org.jflac:jflac-codec:1.5.2")
@@ -47,6 +47,15 @@ dependencies {
     // The SMTC bridge talks to its DLL through JNA; the library only declares
     // it as a runtime dependency, so it has to be added for compilation too.
     implementation("net.java.dev.jna:jna:5.19.1")
+    testImplementation(libs.junit.jupiter)
+    testRuntimeOnly(libs.junit.platform.launcher)
+}
+
+tasks.test {
+    useJUnitPlatform()
+    javaLauncher.set(
+        javaToolchains.launcherFor { languageVersion.set(JavaLanguageVersion.of(21)) }
+    )
 }
 
 compose.desktop {
@@ -82,7 +91,10 @@ compose.desktop {
         nativeDistributions {
             targetFormats(*hostFormats.toTypedArray())
             packageName = "Gladix"
-            packageVersion = "1.4.10"
+            packageVersion = rootProject.file("desktop/src/main/kotlin/dev/gladix/desktop/core/AppVersion.kt")
+                .readText()
+                .let { Regex("""const val NAME = "([^"]+)"""").find(it)?.groupValues?.get(1) }
+                ?: error("AppVersion.NAME not found")
             description = "Gladix - Deezer music player"
             vendor = "Gladix Desktop"
 

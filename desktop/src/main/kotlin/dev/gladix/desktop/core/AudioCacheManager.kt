@@ -6,6 +6,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import java.io.File
 import java.io.InputStream
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -38,9 +40,18 @@ class AudioCacheManager(
         return dir.listFiles()?.filter { it.isFile && !it.name.endsWith(".part") }?.sumOf { it.length() } ?: 0L
     }
 
-    /** Clears all cached files. */
+    private fun cacheKey(trackId: String): String {
+        val quality = settings.getStringOrDefault(PrefsSettings.KEY_QUALITY, PrefsSettings.QUALITY_FLAC)
+        return "${safeFileStem(trackId)}_$quality"
+    }
+
+    /** Clears all cached files, sparing active in-flight `.part` files. */
     fun clear() {
         dir.listFiles()?.forEach { file ->
+            if (file.name.endsWith(".part")) {
+                val stem = file.name.removeSuffix(".part")
+                if (inFlight.contains(stem)) return@forEach
+            }
             runCatching { file.delete() }
         }
     }
@@ -56,25 +67,26 @@ class AudioCacheManager(
     fun preload(track: Track) {
         if (maxSizeBytes <= 0) return
         if (getCached(track.id) != null) return
-        if (!inFlight.add(track.id)) return
+        val key = cacheKey(track.id)
+        if (!inFlight.add(key)) return
 
         scope.launch(Dispatchers.IO) {
-            val partFile = File(dir, "${track.id}.part")
+            val partFile = File(dir, "$key.part")
             try {
-                val stream = client.openStream(track)
-                partFile.outputStream().use { out ->
-                    val buffer = ByteArray(64 * 1024)
-                    while (true) {
-                        val read = stream.read(buffer)
-                        if (read < 0) break
-                        out.write(buffer, 0, read)
+                client.openStream(track).use { stream ->
+                    partFile.outputStream().use { out ->
+                        val buffer = ByteArray(64 * 1024)
+                        while (true) {
+                            val read = stream.read(buffer)
+                            if (read < 0) break
+                            out.write(buffer, 0, read)
+                        }
                     }
                 }
                 if (partFile.length() > 1024) {
                     val ext = detectExtension(partFile)
-                    val targetFile = File(dir, "${track.id}.$ext")
-                    if (targetFile.exists()) targetFile.delete()
-                    partFile.renameTo(targetFile)
+                    val targetFile = File(dir, "$key.$ext")
+                    Files.move(partFile.toPath(), targetFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
                     targetFile.setLastModified(System.currentTimeMillis())
                     evictIfNeeded()
                 } else {
@@ -83,7 +95,7 @@ class AudioCacheManager(
             } catch (e: Exception) {
                 runCatching { partFile.delete() }
             } finally {
-                inFlight.remove(track.id)
+                inFlight.remove(key)
             }
         }
     }
@@ -93,7 +105,8 @@ class AudioCacheManager(
      */
     fun getCached(trackId: String): File? {
         if (maxSizeBytes <= 0) return null
-        val candidates = dir.listFiles { _, name -> name.startsWith("$trackId.") && !name.endsWith(".part") }
+        val key = cacheKey(trackId)
+        val candidates = dir.listFiles { _, name -> name.startsWith("$key.") && !name.endsWith(".part") }
         val file = candidates?.firstOrNull()?.takeIf { it.exists() && it.length() > 0 } ?: return null
         // Update access time for LRU
         file.setLastModified(System.currentTimeMillis())
@@ -116,35 +129,40 @@ class AudioCacheManager(
         }
 
         // Return a tee-ing stream that writes to cache file in background or during read
-        return wrapTeeStream(track.id, originalStream).buffered(64 * 1024)
+        return wrapTeeStream(cacheKey(track.id), originalStream).buffered(64 * 1024)
     }
 
-    private fun wrapTeeStream(trackId: String, upstream: InputStream): InputStream {
-        if (!inFlight.add(trackId)) {
+    internal fun wrapTeeStream(key: String, upstream: InputStream): InputStream {
+        if (!inFlight.add(key)) {
             // Already caching this track in another stream
             return upstream
         }
 
-        val partFile = File(dir, "$trackId.part")
+        val partFile = File(dir, "$key.part")
         val outStream = runCatching { partFile.outputStream() }.getOrNull()
         if (outStream == null) {
-            inFlight.remove(trackId)
+            inFlight.remove(key)
             return upstream
         }
 
         return object : InputStream() {
             private var bytesWritten = 0L
+            private var writeFailed = false
             private var completed = false
             private var closed = false
+            private var finalizing = false
 
             override fun read(): Int {
                 val b = upstream.read()
                 if (b >= 0) {
-                    try {
-                        outStream.write(b)
-                        bytesWritten++
-                    } catch (e: Exception) {
-                        closeOutQuietly()
+                    if (!writeFailed) {
+                        try {
+                            outStream.write(b)
+                            bytesWritten++
+                        } catch (e: Exception) {
+                            writeFailed = true
+                            closeOutQuietly()
+                        }
                     }
                 } else if (!completed) {
                     completed = true
@@ -156,11 +174,14 @@ class AudioCacheManager(
             override fun read(b: ByteArray, off: Int, len: Int): Int {
                 val n = upstream.read(b, off, len)
                 if (n > 0) {
-                    try {
-                        outStream.write(b, off, n)
-                        bytesWritten += n
-                    } catch (e: Exception) {
-                        closeOutQuietly()
+                    if (!writeFailed) {
+                        try {
+                            outStream.write(b, off, n)
+                            bytesWritten += n
+                        } catch (e: Exception) {
+                            writeFailed = true
+                            closeOutQuietly()
+                        }
                     }
                 } else if (n < 0 && !completed) {
                     completed = true
@@ -176,9 +197,11 @@ class AudioCacheManager(
                     upstream.close()
                 } finally {
                     closeOutQuietly()
-                    inFlight.remove(trackId)
-                    if (!completed) {
-                        // Incomplete stream read, discard part file
+                    if (!finalizing) {
+                        inFlight.remove(key)
+                    }
+                    if (!completed || writeFailed) {
+                        // Incomplete or failed stream read, discard part file
                         runCatching { partFile.delete() }
                     }
                 }
@@ -191,21 +214,27 @@ class AudioCacheManager(
 
             private fun finalizeCache() {
                 closeOutQuietly()
-                inFlight.remove(trackId)
-                if (bytesWritten > 1024) { // Only keep if non-trivial audio was read
+                if (!writeFailed && bytesWritten > 1024) { // Only keep if non-trivial audio was read
+                    finalizing = true
                     scope.launch(Dispatchers.IO) {
                         try {
                             val ext = detectExtension(partFile)
-                            val targetFile = File(dir, "$trackId.$ext")
-                            if (targetFile.exists()) targetFile.delete()
-                            partFile.renameTo(targetFile)
+                            val targetFile = File(dir, "$key.$ext")
+                            Files.move(
+                                partFile.toPath(),
+                                targetFile.toPath(),
+                                StandardCopyOption.REPLACE_EXISTING
+                            )
                             targetFile.setLastModified(System.currentTimeMillis())
                             evictIfNeeded()
                         } catch (e: Exception) {
                             runCatching { partFile.delete() }
+                        } finally {
+                            inFlight.remove(key)
                         }
                     }
                 } else {
+                    inFlight.remove(key)
                     runCatching { partFile.delete() }
                 }
             }

@@ -78,6 +78,7 @@ class UpdateChecker(
     var onExitRequest: (() -> Unit)? = null
 
     private val selfUpdater = SelfUpdater()
+    private val stateLock = Any()
 
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -126,9 +127,11 @@ class UpdateChecker(
     suspend fun check(): Unit = withContext(Dispatchers.IO) {
         // A check started mid-download would reset the state and let the auto
         // path begin a second download into the same file.
-        if (busy) return@withContext
-        state = State.Checking
-        error = null
+        synchronized(stateLock) {
+            if (busy) return@withContext
+            state = State.Checking
+            error = null
+        }
         val result = runCatching {
             val request = okhttp3.Request.Builder()
                 .url("https://api.github.com/repos/${AppVersion.REPO}/releases/latest")
@@ -171,14 +174,27 @@ class UpdateChecker(
     /** Downloads the release zip into the app data folder. */
     fun download() {
         val url = downloadUrl ?: return
-        if (state == State.Downloading || state == State.Extracting || state == State.Ready) return
-        if (state == State.Applying) return
-        state = State.Downloading
-        downloadProgress = 0f
+        val name = sanitizeArchiveName(url)
+        if (name == null) {
+            state = State.Failed
+            error = "Unsafe release archive name"
+            return
+        }
+        synchronized(stateLock) {
+            if (state == State.Downloading || state == State.Extracting || state == State.Ready) return
+            if (state == State.Applying) return
+            state = State.Downloading
+            downloadProgress = 0f
+        }
         scope.launch(Dispatchers.IO) {
             val target = File(AppPaths.root, "updates").apply { mkdirs() }
-            val name = url.substringAfterLast('/')
-            val file = File(target, name)
+            val file = File(target, name).canonicalFile
+            val targetBase = target.canonicalFile
+            if (!file.path.startsWith(targetBase.path + File.separator)) {
+                state = State.Failed
+                error = "Unsafe archive path"
+                return@launch
+            }
             val result = runCatching {
                 val request = okhttp3.Request.Builder()
                     .url(url)
@@ -209,11 +225,11 @@ class UpdateChecker(
                 file
             }
             result.onSuccess {
-                val expected = expectedSha256(releaseNotes, it.name)
-                if (expected != null && sha256(it) != expected) {
+                val verificationError = verifyDownloadedArchive(it, releaseNotes)
+                if (verificationError != null) {
                     runCatching { it.delete() }
                     state = State.Failed
-                    error = "checksum mismatch for ${it.name}"
+                    error = verificationError
                     return@onSuccess
                 }
                 downloadedFile = it
@@ -413,6 +429,25 @@ internal fun expectedSha256(notes: String?, fileName: String): String? =
             ) hash.lowercase() else null
         }
         .firstOrNull()
+
+internal fun verifyDownloadedArchive(file: File, notes: String?): String? {
+    val expected = expectedSha256(notes, file.name)
+        ?: return "missing checksum for ${file.name}"
+    if (sha256(file) != expected) {
+        return "checksum mismatch for ${file.name}"
+    }
+    return null
+}
+
+internal fun sanitizeArchiveName(url: String): String? {
+    val name = url.substringAfterLast('/').substringBefore('?').substringBefore('#').trim()
+    if (name.isEmpty() || name == "." || name == ".." || name.contains("..") ||
+        name.contains('/') || name.contains('\\')
+    ) {
+        return null
+    }
+    return name
+}
 
 /** Lowercase hex SHA-256 of a file, streamed so a 100 MB zip is fine. */
 internal fun sha256(file: File): String {

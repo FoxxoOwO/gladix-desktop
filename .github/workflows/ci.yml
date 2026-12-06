@@ -27,5 +27,5 @@ jobs:
       # The self-check is headless and needs no display, but it does exercise
       # the Windows media session and the audio decoders, so Windows is the
       # only runner that can prove the build works.
-      - name: Compile and run the self-check
-        run: ./gradlew.bat :desktop:compileKotlin :desktop:selfCheck --console=plain
+      - name: Compile and run tests and self-checks
+        run: ./gradlew.bat :deezer:test :desktop:test :desktop:selfCheck :desktop:updateProbe --console=plain

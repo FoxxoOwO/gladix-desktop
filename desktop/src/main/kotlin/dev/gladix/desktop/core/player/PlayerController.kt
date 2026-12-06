@@ -121,6 +121,7 @@ class PlayerController(
             isPlaying = it
             systemMedia.onPlayingChanged(it)
         }
+        engine.onBufferingChanged = { isBuffering = it }
         engine.onEnded = { scope.launch { onTrackEnded() } }
         engine.onError = { t -> scope.launch { onEngineError(t) } }
         engine.onFormat = { quality -> streamQuality = quality }
@@ -239,9 +240,13 @@ class PlayerController(
         val list = queue.toMutableList()
         val item = list.removeAt(from)
         list.add(to, item)
-        val currentTrack = current
         queue = list
-        index = currentTrack?.let { list.indexOfFirst { t -> t.id == it.id } } ?: -1
+        index = when {
+            index == from -> to
+            from < index && to >= index -> index - 1
+            from > index && to <= index -> index + 1
+            else -> index
+        }
         rebuildShuffleOrder()
         persist()
     }
@@ -319,9 +324,6 @@ class PlayerController(
             startCurrent(target)
         } else {
             engine.seekTo(target)
-            if (!isPlaying) {
-                isBuffering = true
-            }
         }
     }
 
@@ -479,7 +481,6 @@ class PlayerController(
 
             try {
                 engine.play(opener, startAt)
-                isBuffering = false
                 lastSystemPosition = startAt
                 publishSystemTrack()
                 scheduleScrobble(track)
@@ -491,13 +492,19 @@ class PlayerController(
         }
     }
 
-    private fun scheduleScrobble(track: Track) {        scrobbleJob?.cancel()
+    private fun scheduleScrobble(track: Track) {
+        scrobbleJob?.cancel()
         scrobbleJob = scope.launch {
             val delayMs = client.markPlayedAfterMs()
-            delay(delayMs)
+            var playedMs = 0L
+            while (playedMs < delayMs) {
+                delay(1_000L)
+                if (current?.id != track.id) return@launch
+                if (isPlaying) playedMs += 1_000L
+            }
             if (current?.id == track.id && scrobbledId != track.id) {
                 scrobbledId = track.id
-                client.markPlayed(track, context, delayMs, track.duration)
+                client.markPlayed(track, context, playedMs, track.duration)
             }
         }
     }
