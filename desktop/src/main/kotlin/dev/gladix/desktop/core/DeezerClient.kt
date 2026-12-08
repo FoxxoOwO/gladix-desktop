@@ -19,9 +19,11 @@ import dev.brahmkshatriya.echo.common.models.Track
 import dev.brahmkshatriya.echo.common.models.TrackDetails
 import dev.brahmkshatriya.echo.common.models.User
 import dev.brahmkshatriya.echo.extension.DeezerExtension
+import dev.brahmkshatriya.echo.extension.DeezerSession
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
+import java.io.File
 import java.io.InputStream
 
 /**
@@ -37,21 +39,23 @@ class DeezerClient(val settings: PrefsSettings) {
     var user by mutableStateOf<User?>(null)
         private set
 
-    fun start() {
+    private val userLock = Any()
+
+    fun start(userFile: File = AppPaths.userFile) {
         // The extension reads every setting lazily through the session singleton,
         // so settings must be installed before anything else touches the api.
         extension.setSettings(settings)
         val raw = runCatching {
-            AppPaths.userFile.takeIf { it.isFile }?.readText(Charsets.UTF_8)
+            userFile.takeIf { it.isFile }?.readText(Charsets.UTF_8)
         }.getOrNull() ?: return
         val decoded = runCatching { CredentialVault.decodeUserJson(raw) }.getOrNull() ?: return
         val saved = runCatching { AppJson.decodeFromString<User>(decoded) }.getOrNull() ?: return
-        val sanitized = sanitizeForStorage(saved)
-        if ((CredentialVault.isWindows && !CredentialVault.isEncrypted(raw)) || sanitized != saved) {
-            saveUser(sanitized)
+        if (CredentialVault.isWindows && !CredentialVault.isEncrypted(raw)) {
+            saveUser(saved, userFile)
         }
-        user = sanitized
-        extension.setLoginUser(sanitized)
+        DeezerSession.getInstance().isArlExpired(false)
+        user = saved
+        extension.setLoginUser(saved)
     }
 
     fun isLoggedIn(): Boolean = user != null
@@ -74,29 +78,64 @@ class DeezerClient(val settings: PrefsSettings) {
         val first = users.firstOrNull()
             ?: throw IllegalStateException("Deezer did not return an account")
         if (first.id.isBlank()) throw IllegalStateException("Deezer returned a blank account id")
-        val sanitized = sanitizeForStorage(first)
-        extension.setLoginUser(sanitized)
-        user = sanitized
-        saveUser(sanitized)
+        DeezerSession.getInstance().isArlExpired(false)
+        extension.setLoginUser(first)
+        user = first
+        saveUser(first)
         runCatching { extension.onExtensionSelected() }
-        return sanitized
+        return first
     }
 
-    internal fun sanitizeForStorage(user: User): User =
-        if ("pass" in user.extras) user.copy(extras = user.extras - "pass") else user
+    internal fun syncSessionToDisk(userFile: File = AppPaths.userFile) {
+        synchronized(userLock) {
+            val current = user ?: return
+            val creds = DeezerSession.getInstance().credentials
+            val merged = current.extras.toMutableMap()
+            var changed = false
+            fun merge(key: String, value: String) {
+                if (value.isNotBlank() && merged[key] != value) {
+                    merged[key] = value
+                    changed = true
+                }
+            }
+            merge("arl", creds.arl)
+            merge("sid", creds.sid)
+            merge("token", creds.token)
+            merge("user_id", creds.userId)
+            merge("license_token", creds.licenseToken)
+            if (changed) {
+                val updated = current.copy(extras = merged)
+                user = updated
+                saveUser(updated, userFile)
+            }
+        }
+    }
 
-    private fun saveUser(user: User) {
-        runCatching {
-            val encoded = CredentialVault.encodeUserJson(AppJson.encodeToString(sanitizeForStorage(user)))
-            atomicWriteText(AppPaths.userFile, encoded)
-            CredentialVault.restrictOwnerOnly(AppPaths.userFile)
+    private fun saveUser(user: User, userFile: File = AppPaths.userFile) {
+        synchronized(userLock) {
+            runCatching {
+                val encoded = CredentialVault.encodeUserJson(AppJson.encodeToString(user))
+                atomicWriteText(userFile, encoded)
+                CredentialVault.restrictOwnerOnly(userFile)
+            }
         }
     }
 
     fun logout() {
-        runCatching { extension.setLoginUser(null) }
-        user = null
-        AppPaths.userFile.delete()
+        synchronized(userLock) {
+            runCatching { extension.setLoginUser(null) }
+            user = null
+            AppPaths.userFile.delete()
+        }
+    }
+
+    private suspend inline fun <T> withSession(block: suspend () -> T): T {
+        return try {
+            block().also { syncSessionToDisk() }
+        } catch (t: Throwable) {
+            if (isLoginRequired(t)) logout()
+            throw t
+        }
     }
 
     /** True when a failure means the stored credentials are dead. */
@@ -113,13 +152,13 @@ class DeezerClient(val settings: PrefsSettings) {
 
     // ------------------------------------------------------------------ feeds
 
-    suspend fun homeFeed(): Feed<Shelf> = extension.loadHomeFeed()
-    suspend fun libraryFeed(): Feed<Shelf> = extension.loadLibraryFeed()
-    suspend fun searchFeed(query: String): Feed<Shelf> = extension.loadSearchFeed(query)
+    suspend fun homeFeed(): Feed<Shelf> = withSession { extension.loadHomeFeed() }
+    suspend fun libraryFeed(): Feed<Shelf> = withSession { extension.loadLibraryFeed() }
+    suspend fun searchFeed(query: String): Feed<Shelf> = withSession { extension.loadSearchFeed(query) }
 
-    suspend fun albumDetail(album: Album): Album = extension.loadAlbum(album)
-    suspend fun artistDetail(artist: Artist): Artist = extension.loadArtist(artist)
-    suspend fun playlistDetail(playlist: Playlist): Playlist = extension.loadPlaylist(playlist)
+    suspend fun albumDetail(album: Album): Album = withSession { extension.loadAlbum(album) }
+    suspend fun artistDetail(artist: Artist): Artist = withSession { extension.loadArtist(artist) }
+    suspend fun playlistDetail(playlist: Playlist): Playlist = withSession { extension.loadPlaylist(playlist) }
 
     suspend fun albumTrackPager(album: Album): TrackPager =
         TrackPager(extension.loadTracks(album))
@@ -140,7 +179,9 @@ class DeezerClient(val settings: PrefsSettings) {
         runCatching { extension.loadFeed(track) }.getOrNull()?.allShelves().orEmpty()
 
     /** Tracks of a radio, Flow included. */
-    suspend fun radioTracks(radio: Radio): List<Track> = extension.loadTracks(radio).allItems()
+    suspend fun radioTracks(radio: Radio): List<Track> = withSession {
+        extension.loadTracks(radio).allItems()
+    }
 
     /** Deezer Flow: the account's own endless stream, without a seed. */
     suspend fun flowTracks(): List<Track> =
@@ -230,26 +271,28 @@ class DeezerClient(val settings: PrefsSettings) {
      * beginning. The player decodes forward when seeking.
      */
     suspend fun openStream(track: Track): InputStream = withContext(Dispatchers.IO) {
-        val full = if (track.streamables.isEmpty()) extension.loadTrack(track, false) else track
-        val streamable = pickStreamable(full)
-        val media = extension.loadStreamableMedia(streamable, false)
-        when (media) {
-            is Streamable.Media.Server -> {
-                val source = media.sources.firstOrNull()
-                    ?: throw IllegalStateException("Deezer returned no source")
-                when (source) {
-                    is Streamable.Source.Raw -> {
-                        val provider = source.streamProvider
-                            ?: throw IllegalStateException("Source has no stream provider")
-                        provider.provide(0L, -1L).first
+        withSession {
+            val full = if (track.streamables.isEmpty()) extension.loadTrack(track, false) else track
+            val streamable = pickStreamable(full)
+            val media = extension.loadStreamableMedia(streamable, false)
+            when (media) {
+                is Streamable.Media.Server -> {
+                    val source = media.sources.firstOrNull()
+                        ?: throw IllegalStateException("Deezer returned no source")
+                    when (source) {
+                        is Streamable.Source.Raw -> {
+                            val provider = source.streamProvider
+                                ?: throw IllegalStateException("Source has no stream provider")
+                            provider.provide(0L, -1L).first
+                        }
+
+                        is Streamable.Source.Http -> openHttp(source)
+                        else -> throw IllegalStateException("Unsupported source")
                     }
-
-                    is Streamable.Source.Http -> openHttp(source)
-                    else -> throw IllegalStateException("Unsupported source")
                 }
-            }
 
-            else -> throw IllegalStateException("Unsupported media")
+                else -> throw IllegalStateException("Unsupported media")
+            }
         }
     }
 

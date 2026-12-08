@@ -1,7 +1,9 @@
 package dev.gladix.desktop.core
 
+import dev.brahmkshatriya.echo.common.helpers.ClientException
 import dev.brahmkshatriya.echo.common.models.Track
 import dev.brahmkshatriya.echo.common.models.User
+import dev.brahmkshatriya.echo.extension.DeezerSession
 import dev.gladix.desktop.core.platform.DiscordPresence
 import dev.gladix.desktop.core.player.PlayerController
 import dev.gladix.desktop.core.player.isRecoverableStreamError
@@ -48,18 +50,57 @@ class AuditRegressionTest {
     }
 
     @Test
-    fun `DeezerClient strips plaintext password before storage`() {
+    fun `CredentialVault encrypts User JSON with pass for silent ARL renewal and syncSessionToDisk persists refreshed tokens`() {
+        val userFile = tempDir.resolve("user.json").toFile()
         val prefs = PrefsSettings(tempDir.resolve("settings.properties").toFile())
         val client = DeezerClient(prefs)
-        val user = User(
+        val original = User(
             id = "1",
             name = "Bob",
-            extras = mapOf("arl" to "abc", "pass" to "hunter2", "email" to "b@example.com")
+            extras = mapOf(
+                "arl" to "old-arl",
+                "sid" to "old-sid",
+                "token" to "old-token",
+                "email" to "b@example.com",
+                "pass" to "hunter2"
+            )
         )
-        val sanitized = client.sanitizeForStorage(user)
-        assertFalse("pass" in sanitized.extras)
-        assertEquals("abc", sanitized.extras["arl"])
-        assertEquals("b@example.com", sanitized.extras["email"])
+        // Write legacy plaintext first and verify start() loads pass & migrates to encrypted format on Windows.
+        userFile.writeText(AppJson.encodeToString(User.serializer(), original))
+        client.start(userFile)
+        assertEquals("hunter2", client.user?.extras?.get("pass"))
+        assertEquals("hunter2", DeezerSession.getInstance().credentials.pass)
+        if (CredentialVault.isWindows) {
+            val onDisk = userFile.readText()
+            assertTrue(CredentialVault.isEncrypted(onDisk))
+            assertFalse(onDisk.contains("hunter2"))
+            assertFalse(onDisk.contains("old-arl"))
+        }
+
+        // Simulate DeezerExtension renewing ARL/SID/token in DeezerSession -> syncSessionToDisk persists them.
+        DeezerSession.getInstance().updateCredentials(
+            arl = "refreshed-arl",
+            sid = "refreshed-sid",
+            token = "refreshed-token"
+        )
+        client.syncSessionToDisk(userFile)
+        assertEquals("refreshed-arl", client.user?.extras?.get("arl"))
+
+        val reloaded = DeezerClient(prefs)
+        reloaded.start(userFile)
+        assertEquals("refreshed-arl", reloaded.user?.extras?.get("arl"))
+        assertEquals("refreshed-sid", reloaded.user?.extras?.get("sid"))
+        assertEquals("refreshed-token", reloaded.user?.extras?.get("token"))
+        assertEquals("hunter2", reloaded.user?.extras?.get("pass"))
+    }
+
+    @Test
+    fun `DeezerClient isLoginRequired detects LoginRequired directly and in cause chain`() {
+        val prefs = PrefsSettings(tempDir.resolve("login-req.properties").toFile())
+        val client = DeezerClient(prefs)
+        assertTrue(client.isLoginRequired(ClientException.LoginRequired()))
+        assertTrue(client.isLoginRequired(IllegalStateException("wrapped", ClientException.LoginRequired())))
+        assertFalse(client.isLoginRequired(IOException("network error")))
     }
 
     @Test
